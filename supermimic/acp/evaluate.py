@@ -152,6 +152,7 @@ local_reference_root = reference_cfg is not None and reference_cfg.root_referenc
 mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev),
           RewardCfg(term_window=int(round(term_win / CONTROL_DT)),
                     w_knee_tracking=a_.get("knee_tracking_weight", 0.0),
+                    w_swing_clearance=a_.get("swing_clearance_weight", 0.0),
                     w_self_collision=a_.get("self_collision_weight", 0.0),
                     local_reference_root=local_reference_root,
                     body_reference=reference_cfg is not None and reference_cfg.body_reference),
@@ -180,7 +181,8 @@ C = len(motion.names)
 env = TrackingSim(1 if args.viewer else C, motion, mdp, dev, eval_mode=True, reference_reset_action=reference_task,
                   ground_friction_range=(ground_friction,) * 2 if friction_override else None,
                   box_friction_range=(box_friction,) * 2 if friction_override else None,
-                  primitive_soles=a_.get("primitive_soles", False))
+                  lejulab_physics=a_.get("lejulab_physics", False),
+                      primitive_soles=a_.get("primitive_soles", False))
 
 
 @torch.no_grad()

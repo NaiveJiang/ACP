@@ -81,7 +81,8 @@ def friction_torque(velocity):
     return 0.0
 
 
-def metadata(s17_actuators=False, *, primitive_soles=False, legacy_primitive_soles=False):
+def metadata(s17_actuators=False, *, primitive_soles=False, legacy_primitive_soles=False, legacy_armature=False,
+             legacy_passive_damping=False, lejulab_physics=False):
     """Portable checkpoint contract (no absolute asset or dataset paths)."""
     data = {"id": ROBOT_ID, "joint_names": JOINT_NAMES, "root_body": ROOT_BODY,
         "torso_body": TORSO_BODY, "com_body": COM_BODY, "tracked_bodies": TRACKED_BODIES,
@@ -90,17 +91,24 @@ def metadata(s17_actuators=False, *, primitive_soles=False, legacy_primitive_sol
         "kp_kd_effort_velocity": pd_params(), "default_q": default_joint_pos_list(),
         "action_scale": [action_scale(n) for n in JOINT_NAMES], "stand_height": STAND_HEIGHT,
         "armature": [(_backend.PARAMS[n][4] if ROBOT_ID == "roban" else _backend.motor_of(n)[2]) for n in JOINT_NAMES],
-        "passive_damping_override": .02 if ROBOT_ID == "roban" else None,
+        "passive_damping_override": _backend.PASSIVE_DAMPING if ROBOT_ID == "roban" else None,
         "smooth_friction_static": getattr(_backend, "FRICTION_STATIC", 0.),
         "friction_activation_velocity": getattr(_backend, "ACTIVATION_VEL", None),
         "soft_joint_limit_factor": SOFT_JOINT_LIMIT_FACTOR,
         "mjcf_sha256": hashlib.sha256(Path(MJCF_PATH).read_bytes()).hexdigest(),
         "state_dim": 13 + 2 * NUM_J, "xi_dim": NUM_J + 4,
         "friction_policy": "acp_uniform_geom_friction", "delay_steps": 0}
+    if legacy_passive_damping and ROBOT_ID == "roban":
+        data["passive_damping_override"] = _backend.LEGACY_PASSIVE_DAMPING
+    if legacy_armature and ROBOT_ID == "roban":
+        data["armature"] = _backend.LEGACY_ARMATURE
     if s17_actuators:
         if ROBOT_ID != "roban":
             raise ValueError("S17 actuator metadata requires the RoBan robot")
         data.update(_backend.s17_control_metadata())
+    if lejulab_physics:
+        data.update(control_model="lejulab_lmm_pd_torque_speed_v1",
+                    torque_speed_curves_rpm=_backend.CURVES, friction_policy="lejulab_nominal_flat")
     if primitive_soles:
         if ROBOT_ID != "roban":
             raise ValueError("Primitive-sole metadata requires the RoBan robot")

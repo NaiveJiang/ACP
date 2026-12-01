@@ -13,3 +13,6 @@ pillow==13.0.0
 imageio==2.38.1
 imageio-ffmpeg==0.8.1
 pyyaml==6.0.3
+
+# CPU verification of combined deployment graphs.
+onnxruntime==1.20.1

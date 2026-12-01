@@ -223,10 +223,12 @@ def collect(args):
     ground, box = evaluation_surface_friction(checkpoint["args"])
     delay_steps = DELAY_STEPS if checkpoint["args"].get("s17_actuators") else 0
     self_collision_weight = checkpoint["args"].get("self_collision_weight", 0.0)
+    lejulab_physics = checkpoint["args"].get("lejulab_physics", False)
     primitive_soles = checkpoint["args"].get("primitive_soles", False)
     mdp = MDP(
         kin, motion, torch.tensor(default_joint_pos_list(), device=args.device),
-        RewardCfg(w_self_collision=self_collision_weight, local_reference_root=cfg.root_reference == "local",
+        RewardCfg(w_swing_clearance=checkpoint["args"].get("swing_clearance_weight", 0.0),
+                  w_self_collision=self_collision_weight, local_reference_root=cfg.root_reference == "local",
                   body_reference=cfg.body_reference),
         independent_surface_friction=ground is not None, delay_steps=delay_steps,
     )
@@ -239,7 +241,7 @@ def collect(args):
     report = {
         "checkpoint": str(Path(args.ckpt).resolve()),
         "checkpoint_sha256": hashlib.sha256(Path(args.ckpt).read_bytes()).hexdigest(),
-        "robot": metadata(s17_actuators=bool(delay_steps), primitive_soles=primitive_soles),
+        "robot": metadata(s17_actuators=bool(delay_steps), primitive_soles=primitive_soles, lejulab_physics=lejulab_physics),
         "policy": "ema" if args.ema else "online",
         "args": vars(args).copy(),
         "reference_cfg": dataclasses.asdict(cfg),
@@ -271,7 +273,7 @@ def collect(args):
         1, motion, mdp, args.device, eval_mode=True, reference_reset_action=True,
         ground_friction_range=None if ground is None else (ground, ground),
         box_friction_range=None if box is None else (box, box),
-        primitive_soles=primitive_soles,
+        primitive_soles=primitive_soles, lejulab_physics=lejulab_physics,
     )
     recorder = SolvedContactRecorder(env, args.force_threshold)
     env.substep_callback = recorder

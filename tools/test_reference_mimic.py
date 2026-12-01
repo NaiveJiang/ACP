@@ -17,6 +17,7 @@ from supermimic.acp.collect_mimic import (
 )
 from supermimic.acp.env import surface_friction_values, validate_surface_friction
 from supermimic.acp.footstep.motion_matching import Robot
+from supermimic.acp.footstep.motion_codec import upstream_holdout
 from supermimic.acp.footstep.play_lmm_tracker import GamepadSteering, OmnidirectionalSteering
 from supermimic.acp.footstep.lmm_contact import (FORMAT as FOOTHOLD_FORMAT, LOOKAHEAD, POSE_FEATURES, Preview,
                                               check_seed_codec, decode_events, label_rows, load_head, world_events)
@@ -25,6 +26,8 @@ from supermimic.acp.footstep.finetune_lmm_contacts import WorldPlan, expand_poli
 from supermimic.acp.footstep.lmm_contact_scenarios import SCHEMA as SCENARIO_SCHEMA, read_scenarios
 from supermimic.acp.footstep.rollout_controller import digest
 from supermimic.acp.footstep.rollout_controller import encode_event_plan, split_rollouts
+from supermimic.acp.footstep.rollout_library import resample as resample_lmm_rollout
+from supermimic.acp.footstep.train_joint_lmm import PadInput, no_new_falls, omnidirectional_score
 from supermimic.acp.frax_rollout import prepare_references, touchdown_windows
 from supermimic.acp.kinematics import RobotKinematics
 from supermimic.acp.mdp import (
@@ -309,6 +312,30 @@ def test_cpp_style_gamepad_keeps_speed_and_redirects_the_lmm_query():
     assert hold.drive == (-1.55, 0.) and hold.heading == reverse.heading
 
 
+def test_joint_omnidirectional_task_scores_body_frame_velocity_and_mirrors_turn_inputs():
+    pad = PadInput((.8, .4, -.5, 0.), (True, False, True), (.60, 0.))
+    assert pad.mirrored() == PadInput((.8, -.4, .5, 0.), (False, True, True), (0., .60))
+    assert pad.mirrored().mirrored() == pad
+    rotation = torch.tensor([[[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]]])
+    velocity = torch.tensor([[0., 1., 0.]])
+    omega = torch.zeros_like(velocity)
+    q = torch.zeros(1, NUM_J)
+    state = (torch.zeros_like(velocity), rotation, velocity, omega, q, q)
+    window = tuple(part[:, None] for part in state)
+    _, speed_error, heading_error, ref_error, stop_speed = omnidirectional_score(
+        np.array([1., 0., 0.]), np.pi/2, state, window, None)
+    np.testing.assert_allclose([speed_error, heading_error, ref_error, stop_speed], 0., atol=1e-7)
+    _, _, error, _, stop_speed = omnidirectional_score(np.zeros(3), 0., state, window, None)
+    assert error == pytest.approx(np.pi/2)
+    assert stop_speed == pytest.approx(1.)
+
+
+def test_joint_omnidirectional_rejects_a_new_fall_even_if_total_falls_unchanged():
+    before = [{"failed": False}, {"failed": True}]
+    assert not no_new_falls(before, [{"failed": True}, {"failed": False}])
+    assert no_new_falls(before, [{"failed": False}, {"failed": False}])
+
+
 def test_cpp_style_right_stick_aim_is_remembered_for_forward_drive():
     steering = GamepadSteering(.72, 1.55, 2.8, .20)
     mode = dict(walk=False, orbit=False, hold=False, camera_yaw=.3)
@@ -384,7 +411,7 @@ def test_omnidirectional_triggers_hold_peak_angle_and_respect_turn_side(side):
     assert np.degrees(move(0.).resolve(0.)[1]) == pytest.approx(sign * 180.)
     command = move(0., axes=(1., 0., -.5))
     np.testing.assert_allclose(command, [1.55, 0., -.7])
-    np.testing.assert_allclose(move(0., axes=(-1., 0., 0.)), [-1.55, 0., 0.])
+    np.testing.assert_allclose(move(0., axes=(-1., 0., 0.)), [-.8, 0., 0.])
 
 
 @pytest.mark.parametrize(("buttons", "triggers", "target"), [
@@ -485,6 +512,39 @@ def test_rollout_split_keeps_mirrors_and_segments_together():
     val = {part["take"] for part in split["val"]}
     assert not train & val
     assert {part["category"] for part in split["train"]} == {"walk", "run", "idle"}
+
+
+def test_lmm_rollout_resampling_keeps_measured_motion_and_original_intent_separate():
+    robot = Robot()
+    rng = np.random.default_rng(1)
+    n = 101
+    pose = np.zeros((n, 7 + NUM_J))
+    pose[:, 3] = 1.
+    pose[:, 2] = .8
+    pose[:, 0] = np.arange(n) * .016
+    pose[:, 7:] = rng.normal(0., .02, size=(n, NUM_J))
+    reference = pose.copy()
+    reference[:, 0] = np.arange(n) * .02
+    velocity = np.zeros((n, 6 + NUM_J))
+    velocity[:, 0] = .8
+    stance = np.broadcast_to([True, False], (n, 2))
+    sample = dict(qpos=pose, qvel=velocity, reference_qpos=reference, fps=50.,
+                  sole_pos_w=np.zeros((n, 2, 3)), foot_contact_raw=stance, source_row=np.arange(n))
+    converted = resample_lmm_rollout(sample, robot)
+    assert converted["qpos"].shape == (121, robot.model.nq)
+    np.testing.assert_allclose(converted["qvel"][:, 0], .8)
+    np.testing.assert_allclose(converted["desired_command"][:, 0], 1.)
+    np.testing.assert_array_equal(converted["stance"], np.broadcast_to([True, False], (121, 2)))
+
+
+def test_lmm_rollout_holdout_groups_all_windows_from_a_source():
+    db = SimpleNamespace(names=["idle", "walk", "fast1", "fast2", "run", "run_mirror"],
+                         source_groups=["idle", "walk", "fast", "fast", "run", "run"],
+                         source_categories=["idle", "walk", "run", "run", "run", "run"],
+                         high_step_clips=np.array([False, False, True, True, False, False]),
+                         candidates=np.arange(6), clip=np.arange(6),
+                         idle=np.array([True, False, False, False, False, False]))
+    np.testing.assert_array_equal(upstream_holdout(db), [4, 5])
 
 
 def test_lmm_footstep_decoder_keeps_multiple_events_and_confirms_window_edge():
@@ -724,3 +784,10 @@ def test_success_export_loads_as_motion_and_force_based_contact_task(tmp_path):
     with np.load(tmp_path / "contacts/flat/test.npz") as archive:
         assert archive["raw_contacts"][0, 0] == 0
     assert terrain_array(boxes).shape == (0, 1, 10)
+
+def test_omnidirectional_mm_stick_preserves_diagonal_angle():
+    steer = OmnidirectionalSteering(.72, 2.2, 2.8, .20)
+    axis = np.sqrt(.5)
+    command = steer.update_omnidirectional((axis, axis, 0.), walk=False, robot_yaw=0.,
+                                            dpad=(False,)*3, triggers=(0., 0.), preserve_drive_angle=True)
+    np.testing.assert_allclose(command, [2.45*axis, 2.45*axis, 0.])

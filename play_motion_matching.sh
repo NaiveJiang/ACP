@@ -7,9 +7,14 @@ export PYTHONNOUSERSITE=1
 PYTHON="${FOOTSTEP_PYTHON:-$ROOT/.venv_footstep/bin/python}"
 
 mode="${1:-}"
-if [[ "$mode" == --s17-reference || "$mode" == --s17-search || "$mode" == --s17-plan ]]; then
+if [[ "$mode" == --s17-reference || "$mode" == --s17-search || "$mode" == --s17-plan || "$mode" == --s17-lmm-diagonal-data || "$mode" == --s17-projector-teacher || "$mode" == --train-online-lmm || "$mode" == --audit-lmm-gait || "$mode" == --mm-tracker || "$mode" == --joint-rollout-mm ]]; then
     shift
-    SOURCE="${S17_REFERENCE_SOURCE:-$HOME/Motion-Matching-main}"
+    # The Python bridge and prepared catalogues need the matching S17 C++ API.
+    if [[ "$mode" != --s17-reference || ${1:-} == --upstream-roban ]]; then
+        SOURCE="${S17_REFERENCE_SOURCE:-$ROOT/third_party/s17_matcher}"
+    else
+        SOURCE="${S17_REFERENCE_SOURCE:-$HOME/Motion-Matching-main}"
+    fi
     if [[ ! -f "$SOURCE/s17_controller.cpp" ]]; then
         printf 'Cannot find s17_controller.cpp in %s\n' "$SOURCE" >&2
         exit 1
@@ -56,14 +61,10 @@ import sys
 import mujoco
 
 from supermimic.acp.roban import get_spec
+from supermimic.acp.footstep.motion_matching import add_motion_floor
 
 spec = get_spec()
-spec.add_texture(name="reference_grid", type=mujoco.mjtTexture.mjTEXTURE_2D,
-                 builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER, width=64, height=64,
-                 rgb1=[.27, .31, .35], rgb2=[.20, .24, .28])
-spec.add_material(name="reference_floor", textures=["reference_grid"], texrepeat=[1., 1.], texuniform=True)
-spec.worldbody.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE,
-                        size=[0., 0., .25], material="reference_floor")
+add_motion_floor(spec, "floor")
 spec.worldbody.add_light(pos=[0, 0, 4], dir=[0, 0, -1])
 Path(sys.argv[1]).write_text(spec.to_xml())
 PY
@@ -73,7 +74,19 @@ PY
             "$SOURCE/s17_controller.cpp" "${mujoco_libraries[0]}" -Wl,-rpath,"$mujoco_dir" -lglfw \
             -o "$build_dir/s17_search.so"
         module="supermimic.acp.footstep.motion_matching"
-        if [[ "$mode" == --s17-plan ]]; then
+        if [[ "$mode" == --s17-projector-teacher ]]; then
+            module="tools.collect_s17_projector_teacher"
+        elif [[ "$mode" == --joint-rollout-mm ]]; then
+            module="supermimic.acp.footstep.train_joint_lmm"
+        elif [[ "$mode" == --mm-tracker ]]; then
+            module="supermimic.acp.footstep.play_lmm_tracker"
+        elif [[ "$mode" == --audit-lmm-gait ]]; then
+            module="tools.audit_s17_lmm_gait"
+        elif [[ "$mode" == --train-online-lmm ]]; then
+            module="tools.train_s17_imagined_projector"
+        elif [[ "$mode" == --s17-lmm-diagonal-data ]]; then
+            module="tools.prepare_lmm_diagonal_data"
+        elif [[ "$mode" == --s17-plan ]]; then
             module="supermimic.acp.footstep.reference_planner"
         fi
         "$PYTHON" -m "$module" --upstream-roban "$preview" \

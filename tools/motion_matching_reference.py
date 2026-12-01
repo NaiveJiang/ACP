@@ -8,7 +8,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 from supermimic.acp.footstep.lafan_reference import ReferenceGeometry
-from supermimic.acp.footstep.motion_matching import Robot, read_upstream_poses
+from supermimic.acp.footstep.motion_matching import Robot, read_upstream_poses, upstream_clips
 from supermimic.acp.footstep.s17_alignment import Mirror
 
 
@@ -166,8 +166,17 @@ def write_native_catalogue(preview, out):
               *("root_rotate"+axis for axis in "WXYZ"), *robot.joints]
     out.mkdir()
     files = []
+    clips = upstream_clips(preview)
     for index, (name, pose) in enumerate(read_upstream_poses(robot, preview)):
         filename = f"{index:02d}_{name.replace(' ', '_')}.csv"
+        group = None
+        if clips[index]["category"] == "idle":
+            group = "idle"
+        elif clips[index].get("purpose") == "crossover":
+            group = "crossover_" + clips[index]["direction"]
+        if group:
+            (out/group).mkdir(exist_ok=True)
+            filename = group + "/" + filename
         rows = np.column_stack((np.arange(len(pose)), pose[:, columns]))
         np.savetxt(out/filename, rows, delimiter=",", fmt=["%d"]+["%.17g"]*len(columns),
                    header=",".join(fields), comments="")

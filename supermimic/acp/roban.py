@@ -93,7 +93,16 @@ _LEG = [
 _ARM = [(14.25, .907, 14.1, 10.5, .015, .25)] + [
     (14.25, .907, 37., 15., .018, scale) for scale in (.05, .05, .25)
 ]
-PARAMS = dict(zip(JOINT_NAMES, [_WAIST] + _LEG * 2 + _ARM * 2))
+_EXPLICIT_PD = [_WAIST] + _LEG * 2 + _ARM * 2
+LEGACY_ARMATURE = [params[4] for params in _EXPLICIT_PD]
+# Replay of older training dynamics can select the previous reflected inertias.
+USE_LEGACY_ARMATURE = os.environ.get("ACP_ROBAN_LEGACY_ARMATURE") == "1"
+LEGACY_PASSIVE_DAMPING = .02
+PASSIVE_DAMPING = LEGACY_PASSIVE_DAMPING if USE_LEGACY_ARMATURE else .2
+PARAMS = {
+    name: (*params[:4], params[4] if USE_LEGACY_ARMATURE else gains[2], params[5])
+    for name, params, gains in zip(JOINT_NAMES, _EXPLICIT_PD, GAINS, strict=True)
+}
 DEFAULT_JOINT_POS = dict(zip(JOINT_NAMES, [0., -.285, -.0194, -.201, .404, -.221, 0.,
     .285, .0194, .201, .404, -.221, 0., 0., .05, 0., -.2, 0., -.05, 0., -.2]))
 
@@ -181,7 +190,7 @@ def get_spec(*, self_collision=False, primitive_soles=False) -> mujoco.MjSpec:
     for name in JOINT_NAMES:
         joint = spec.joint(name)
         joint.armature = PARAMS[name][4]
-        joint.damping[:] = (.02, 0., 0.)
+        joint.damping[:] = (PASSIVE_DAMPING, 0., 0.)
         joint.frictionloss = 0.
     return spec
 
@@ -222,23 +231,27 @@ class S17PdActuator(RobanPdActuator):
         )
 
 
-def robot_cfg(s17_actuators=False, *, self_collision=False, primitive_soles=False):
-    if s17_actuators:
+def robot_cfg(s17_actuators=False, *, self_collision=False, primitive_soles=False, lejulab_physics=False):
+    if lejulab_physics and (s17_actuators or USE_LEGACY_ARMATURE):
+        raise ValueError("LejuLab LMM uses platform inertia, explicit PD and undelayed targets")
+    if s17_actuators or lejulab_physics:
         groups = {}
         for name, gains, curve in zip(JOINT_NAMES, GAINS, CURVES, strict=True):
+            if lejulab_physics:
+                gains = (*PARAMS[name][:2], PARAMS[name][4])
             groups.setdefault((*gains, *PARAMS[name][2:4], curve), []).append(name)
         acts = tuple(
             S17PdActuatorCfg(
                 target_names_expr=tuple(names), stiffness=kp, damping=kd,
                 armature=inertia, effort_limit=effort, speed_limit=speed, curve=curve,
-                frictionloss=0.0, viscous_damping=0.02,
+                frictionloss=0.0, viscous_damping=PASSIVE_DAMPING,
             )
             for (kp, kd, inertia, effort, speed, curve), names in groups.items()
         )
     else:
         acts = tuple(RobanPdActuatorCfg(target_names_expr=(n,), stiffness=PARAMS[n][0], damping=PARAMS[n][1],
-            effort_limit=PARAMS[n][2], armature=PARAMS[n][4], frictionloss=0., viscous_damping=.02) for n in JOINT_NAMES)
-    return EntityCfg(spec_fn=partial(get_spec, self_collision=self_collision,
-                                    primitive_soles=primitive_soles),
+            effort_limit=PARAMS[n][2], armature=PARAMS[n][4], frictionloss=0., viscous_damping=PASSIVE_DAMPING) for n in JOINT_NAMES)
+    return EntityCfg(spec_fn=partial(get_spec, self_collision=self_collision or lejulab_physics,
+                                    primitive_soles=primitive_soles or lejulab_physics),
         init_state=EntityCfg.InitialStateCfg(pos=(0., 0., STAND_HEIGHT), joint_pos=DEFAULT_JOINT_POS, joint_vel={".*": 0.}),
         articulation=EntityArticulationInfoCfg(actuators=acts, soft_joint_pos_limit_factor=SOFT_JOINT_LIMIT_FACTOR))

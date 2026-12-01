@@ -130,18 +130,24 @@ class HeadingStick:
         return np.array([maximum*forward_fraction, 0., turn])
 
 
+def add_motion_floor(spec, geom_name):
+    """World-fixed checker for judging stance-foot motion in both MM viewers."""
+    spec.add_texture(name="motion_grid", type=mujoco.mjtTexture.mjTEXTURE_2D,
+                     builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER, width=256, height=256,
+                     rgb1=[.27, .33, .39], rgb2=[.68, .73, .77])
+    mat = spec.add_material(name="motion_floor", texrepeat=[2., 2.], texuniform=True,
+                            reflectance=0., specular=0.)
+    mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "motion_grid"
+    spec.worldbody.add_geom(name=geom_name, type=mujoco.mjtGeom.mjGEOM_PLANE,
+                            size=[0, 0, .25], material="motion_floor")
+
+
 class Robot:
     def __init__(self):
         from ..roban import JOINT_NAMES, get_spec
         self.joints = JOINT_NAMES
         spec = get_spec()
-        spec.add_texture(name="motion_grid", type=mujoco.mjtTexture.mjTEXTURE_2D,
-                         builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER, width=64, height=64,
-                         rgb1=[.27, .31, .35], rgb2=[.20, .24, .28])
-        spec.add_material(name="motion_floor", textures=["motion_grid"], texrepeat=[1., 1.], texuniform=True)
-        spec.worldbody.add_geom(name="ground", type=mujoco.mjtGeom.mjGEOM_PLANE,
-                                size=[0, 0, .25], material="motion_floor")
-        spec.worldbody.add_light(pos=[0, 0, 4], dir=[0, 0, -1])
+        add_motion_floor(spec, "ground")
         self.model = spec.compile()
         self.data = mujoco.MjData(self.model)
         self.free = int(np.flatnonzero(self.model.jnt_type == mujoco.mjtJoint.mjJNT_FREE).item())
@@ -231,19 +237,32 @@ def read_upstream_poses(robot, directory):
 
 def upstream_clip_name(clip):
     name = clip["raw_motion"]
-    if clip.get("purpose") == "high_step_run":
+    if clip.get("purpose") in ("high_step_run", "straight_backward", "planted_pivot", "crossover"):
         name += f"_{clip['source_row_start']}-{clip['source_row_stop']}"
+    if clip.get("purpose") == "crossover" and clip.get("direction", "").startswith("fast_"):
+        name += "_fast"
     return name + (" mirrored" if clip["mirrored"] else "")
 
 
-def read_upstream_tracks(robot, reference, clips):
+ROLLOUT_SOURCE = "frax_physics_rollout"
+
+
+def read_upstream_tracks(robot, reference, clips, *, measured=False):
     for clip in clips:
-        name = upstream_clip_name(clip)
+        name = clip["case"] if measured else upstream_clip_name(clip)
         with np.load(reference/(clip["case"]+"_labels.npz")) as data:
             pose = data["qpos"]
+            extra = {key: data[key] for key in ("qvel", "sole_pos_w", "stance", "desired_command")} if measured else None
         if pose.shape != (clip["frames"], robot.model.nq) or not np.isfinite(pose).all():
             raise ValueError(f"Invalid RoBan pose archive for {name}")
-        yield name, pose
+        if extra is None:
+            yield name, pose
+            continue
+        tails = dict(qvel=(6+len(robot.joints),), sole_pos_w=(2, 3), stance=(2,), desired_command=(3,))
+        if any(extra[key].shape != (len(pose), *shape) or not np.isfinite(extra[key]).all()
+               for key, shape in tails.items()):
+            raise ValueError(f"Invalid measured LMM fields for {name}")
+        yield name, pose, extra
 
 
 class Database:
@@ -267,9 +286,16 @@ class Database:
                 raise ValueError(f"Unknown upstream clip {case!r}. Available clips: {available}")
             clips = selected
         db = cls.__new__(cls)
-        db._build(robot, fps, read_upstream_tracks(robot, directory/"reference", clips), smooth=False,
+        measured = manifest.get("trajectory_source") == ROLLOUT_SOURCE
+        db._build(robot, fps, read_upstream_tracks(robot, directory/"reference", clips, measured=measured), smooth=False,
                   preserve_ground=manifest.get("retargeter") == "frax")
+        db.source_groups = [clip["source_group"] for clip in clips] if measured else None
+        db.source_categories = [clip["category"] for clip in clips] if measured else None
         db.high_step_clips = np.array([clip.get("purpose") == "high_step_run" for clip in clips])
+        db.backward_sources = {i: clip["raw_motion"] for i, clip in enumerate(clips)
+                               if clip.get("purpose") == "straight_backward"}
+        db.teacher_commands = {i: clip["teacher_body_command"] for i, clip in enumerate(clips)
+                               if "teacher_body_command" in clip}
         if high_step_running:
             db.running_frames = db.candidates[db.high_step_clips[db.clip[db.candidates]]]
             if len(db.running_frames):
@@ -284,23 +310,32 @@ class Database:
     def _build(self, robot, fps, tracks, *, smooth, preserve_ground=False):
         steps = np.rint(LOOKAHEAD * fps).astype(int)
         self.names = []
+        self.source_groups = None
+        self.source_categories = None
         self.fps = float(fps)
         self.preserve_ground = preserve_ground
         self.projector = None
         self.running_frames = np.empty(0, dtype=int)
         self.ignore_neighbor = max(1, round(.40*fps))
         poses, features, intents, contacts, candidates, ends, clip_ids, idle = [], [], [], [], [], [], [], []
+        velocities, requested = [], []
         look = max(1, round(.20*fps))
         cursor = 0
-        for clip, (name, pose) in enumerate(tracks):
+        for clip, (name, pose, *measurements) in enumerate(tracks):
             self.names.append(name)
             if smooth:
                 smooth_pose(pose, robot.root, robot.joint_qpos)
-            feet = np.empty((len(pose), 2, 3))
-            for i, frame in enumerate(pose):
-                robot.data.qpos[:] = frame
-                mujoco.mj_kinematics(robot.model, robot.data)
-                feet[i] = robot.foot_positions()
+            measured = measurements[0] if measurements else None
+            if measured is None:
+                feet = np.empty((len(pose), 2, 3))
+                for i, frame in enumerate(pose):
+                    robot.data.qpos[:] = frame
+                    mujoco.mj_kinematics(robot.model, robot.data)
+                    feet[i] = robot.foot_positions()
+            else:
+                feet = measured["sole_pos_w"]
+                velocities.append(measured["qvel"])
+                requested.append(measured["desired_command"])
             root = pose[:, robot.root:robot.root+7]
             lowest_foot = feet[..., 2].min(axis=1)
             upright = 1. - 2.*np.square(root[:, 4:6]).sum(-1)
@@ -315,16 +350,19 @@ class Database:
             # Use the foot-center calibration only for contact heuristics on Frax input.
             # Its root height is already aligned to the S17 collision mesh floor.
             contact_feet = feet - np.array([0., 0., ground]) if preserve_ground else feet
-            good = upright_frames & (lowest_foot-ground > -.045) & (lowest_foot-ground < .085)
+            good = (upright_frames if measured is not None else
+                    upright_frames & (lowest_foot-ground > -.045) & (lowest_foot-ground < .085))
             yaw = heading(root[:, 3:7])
             ids = np.arange(len(pose))
             next_bad = np.minimum.accumulate(np.where(good, len(pose), ids)[::-1])[::-1]
             end = np.maximum(ids, next_bad-1)
             future = np.minimum(ids[:, None] + steps, end[:, None])
-            root_velocity = local(np.gradient(root[:, :3], axis=0)*fps, yaw)
+            linear = measured["qvel"][:, :3] if measured is not None else np.gradient(root[:, :3], axis=0)*fps
+            root_velocity = local(linear, yaw)
             foot_velocity = local(np.gradient(feet, axis=0)*fps, yaw[:, None])
             foot_position = local(feet-root[:, None, :3], yaw[:, None])
-            contacts.append(planted(contact_feet, foot_velocity))
+            stance = measured["stance"] if measured is not None else planted(contact_feet, foot_velocity)
+            contacts.append(stance)
             trajectory = rotate(root[future, :2]-root[:, None, :2], -yaw[:, None])
             direction = planar_heading(yaw[future]-yaw[:, None])
             feature = np.column_stack((foot_position.reshape(-1, 6), foot_velocity.reshape(-1, 6),
@@ -334,6 +372,8 @@ class Database:
                      & (np.abs(direction[..., 1]).max(axis=-1) < .15)
                      & (np.linalg.norm(foot_velocity, axis=-1).max(axis=-1) < .20)
                      & (contact_feet[..., 2].max(axis=-1) < .065) & (direction[..., 0].min(axis=-1) > 0.))
+            if measured is not None:
+                still &= stance.all(axis=1)
             poses.append(pose)
             features.append(feature)
             soon = np.minimum(ids + look, len(pose)-1)
@@ -347,6 +387,8 @@ class Database:
             idle.append(still)
             cursor += len(pose)
         self.pose = np.concatenate(poses)
+        self.measured_qvel = np.concatenate(velocities) if velocities else None
+        self.requested_intent = np.concatenate(requested) if requested else None
         self.features = np.concatenate(features)
         self.intent = np.concatenate(intents)
         self.stance = np.concatenate(contacts)
@@ -380,6 +422,10 @@ class Database:
             digest.update(np.ascontiguousarray(array).tobytes())
         if self.preserve_ground:
             digest.update(np.ascontiguousarray(self.pose).tobytes())
+        if self.measured_qvel is not None:
+            for array in (self.measured_qvel, self.requested_intent, self.stance):
+                digest.update(np.ascontiguousarray(array).tobytes())
+            digest.update(repr(self.source_groups).encode())
         digest.update(repr((self.names, self.fps, self.ignore_neighbor)).encode())
         return digest.hexdigest()
 
@@ -646,6 +692,9 @@ def main():
     source.add_argument("--gamepad", action="store_true")
     parser.add_argument("--strafe", action="store_true", help="Use body-relative movement and independent turning")
     parser.add_argument("--hold-heading", action="store_true", help="Keep the current heading in C++ playback")
+    parser.add_argument("--turn-degrees", type=float, help="One relative heading request in native search")
+    parser.add_argument("--turn-at", type=float, default=0., help="Playback seconds before issuing --turn-degrees")
+    parser.add_argument("--robot-gamepad", action="store_true", help="Body velocity, right-stick yaw rate, D-pad/trigger heading targets")
     source.add_argument("--velocity", type=float, nargs=3, metavar=("VX", "VY", "WZ"))
     parser.add_argument("--projector", type=Path, help="Use a trained network to shortlist motion matches")
     parser.add_argument("--s17-aligned", action="store_true", help="Use S17 selections, mirroring and simulation-root correction")
@@ -665,6 +714,14 @@ def main():
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--seconds", type=float, default=0., help="Zero runs until the viewer is closed")
     args = parser.parse_args()
+    if not np.isfinite(args.turn_at) or args.turn_at < 0 or (args.turn_at and args.turn_degrees is None):
+        parser.error("--turn-at requires --turn-degrees and a finite, nonnegative time")
+    if args.turn_degrees is not None and (not args.s17_search_library or args.switch or args.gamepad
+            or (args.velocity and args.velocity[2] != 0)
+            or not np.isfinite(args.turn_degrees) or abs(args.turn_degrees) > 180):
+        parser.error("--turn-degrees requires --s17-search and an angle between -180 and 180 without --switch")
+    if args.robot_gamepad and not (args.gamepad and args.s17_search_library):
+        parser.error("--robot-gamepad requires --s17-search --gamepad")
     if args.upstream_baseline and args.upstream_roban is None:
         parser.error("--upstream-baseline requires --upstream-roban")
     if args.hold_heading and not args.s17_search_library:
@@ -721,7 +778,9 @@ def main():
             if args.gamepad_wait:
                 print(f"正在查找手柄，最多等待 {args.gamepad_wait:g} 秒。", flush=True)
             gamepad = Gamepad(args.gamepad_library, wait=args.gamepad_wait)
-            if args.s17_search_library:
+            if args.robot_gamepad:
+                mapping = "左摇杆平移，右摇杆连续转，方向键或 LT/RT 指定一次转角"
+            elif args.s17_search_library:
                 mapping = ("左摇杆给速度，沿机身朝向移动，右摇杆指定航向，LT 锁定朝向并允许后退或横移，"
                            "RT + 右摇杆转镜头，A 慢走，LB/RB 缩放")
             elif use_s17_stick:
@@ -827,6 +886,18 @@ def main():
         heading_stick = HeadingStick(limits, args.deadzone)
         camera_azimuth, camera_elevation = (-25. if native_playback is not None else 0.), -19.
 
+        robot_stick = None
+        if args.robot_gamepad:
+            from .play_lmm_tracker import OmnidirectionalSteering
+            robot_stick = OmnidirectionalSteering(.72, 2.2, 2.8, .20)
+        if robot_stick is not None or args.turn_degrees is not None:
+            last_yaw = unwrapped_yaw = float(heading(player.pose[robot.root+3:robot.root+7]))
+            if robot_stick is not None:
+                robot_stick.reset(last_yaw)
+            else:
+                turn_frame = round(args.turn_at * args.fps)
+                body_drive = command[:2].copy()
+
         def report():
             if count:
                 shown_command = native_playback.command if native_playback is not None else command
@@ -849,7 +920,29 @@ def main():
                 segment_velocity[:] = 0.
                 count, segment_start = 0, player.switches
                 segment_reanchors = player.stepper_reanchors
-            if gamepad:
+            native_goal = None
+            native_body_yaw = None
+            if args.turn_degrees is not None or robot_stick is not None:
+                yaw = float(heading(player.pose[robot.root+3:robot.root+7]))
+                unwrapped_yaw += math.remainder(yaw - last_yaw, math.tau)
+                last_yaw = yaw
+                if args.turn_degrees is not None:
+                    if elapsed == turn_frame:
+                        fixed_yaw = unwrapped_yaw + math.radians(args.turn_degrees)
+                    if elapsed >= turn_frame:
+                        native_goal = yaw, fixed_yaw - unwrapped_yaw
+                        command = np.r_[body_drive, 0.]
+                    else:
+                        hold_heading = True
+                        command = np.r_[rotate(body_drive, yaw), 0.]
+            if robot_stick is not None:
+                axes, _ = gamepad.read(full_right=True)
+                dpad, triggers = gamepad.turning_inputs()
+                command, native_goal = robot_stick.native_request(
+                    axes, walk=gamepad.left_stick_pressed(), robot_yaw=yaw, dpad=dpad, triggers=triggers)
+                if native_goal is None:
+                    native_body_yaw = yaw
+            elif gamepad:
                 axes, reset = gamepad.read(full_right=not args.strafe)
                 if s17_stick is not None:
                     walk, orbit, zoom = gamepad.motion_matching_buttons()
@@ -894,7 +987,8 @@ def main():
                     command = heading_stick.update(axes, np.deg2rad(camera_azimuth), body_yaw,
                                                    run_speed=args.run_speed if running else None)
                     heading_target = body_yaw if heading_stick.target_yaw is None else heading_stick.target_yaw
-            step_args = ({"gamepad_input": native_input, "hold_heading": hold_heading}
+            step_args = ({"gamepad_input": native_input, "hold_heading": hold_heading, "heading_goal": native_goal,
+                          "body_yaw": native_body_yaw}
                          if native_playback is not None else {"heading_target": heading_target})
             if viewer is None:
                 player.step(command, **step_args)
@@ -908,7 +1002,7 @@ def main():
                     velocity_label = "World vx / vy / yaw rate" if native_playback is not None else "vx / vy / yaw rate"
                     info_keys = f"{velocity_label}\nMatched clip"
                     info_values = f"{cmd}\n{player.clip_name}"
-                    if native_playback is not None and gamepad is not None:
+                    if native_playback is not None and (native_goal is not None or (gamepad is not None and robot_stick is None)):
                         info_keys = "World vx / vy\nTarget heading\nMatched clip"
                         vx, vy = shown_command[:2]
                         info_values = f"{vx:+.2f}  {vy:+.2f}\n{np.rad2deg(native_playback.target_heading):+.0f} deg\n{player.clip_name}"

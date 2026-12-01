@@ -101,7 +101,7 @@ class ReferenceTask:
         inverse = rotation.transpose(-1, -2)
         local_velocity = (inverse @ velocity.unsqueeze(-1)).squeeze(-1)
         local_angular = (inverse @ angular.unsqueeze(-1)).squeeze(-1)
-        reference = torch.cat((orientation_error, local_velocity, local_angular, q, qd, body.flatten(-2)), -1)
+        reference = torch.cat((orientation_error, local_velocity, local_angular, q, qd, body.reshape(*body.shape[:-2], -1)), -1)
         scan = height_scan(state[0], state[1], boxes, self.scan_offsets)
         return torch.cat((reference.flatten(1), scan), -1)
 

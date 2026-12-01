@@ -45,11 +45,45 @@ class ReferencePlanner:
         self.source_hz = int(self.source_hz)
         robot = playback.robot
         self.columns = np.r_[np.arange(robot.root, robot.root+7), robot.joint_qpos]
+        self.last_feet = None
+        self.last_support = None
+        self.translation_correction = np.zeros(2)
+        self.clearance = None
+        if getattr(playback, "platform_floor", False):
+            from .sole_clearance import PlatformSoleClearance
+            self.clearance = PlatformSoleClearance()
         self.frame = 0
         self.tick = 0
         self.previous_command = np.zeros(3)
 
-    def plan(self, command, *, dense_offsets=None):
+    def stabilize_feet(self, sampled, drive_speed):
+        heights, centers = self.clearance.measure(sampled)
+        lift = np.maximum(0., -heights.min(axis=1))
+        sampled[:, 2] += lift
+        # Approximate stance on the flat floor; taper the constraint through toe-off.
+        support = np.clip(1. - (heights + lift[:, None])/.012, 0., 1.)
+        previous = centers[0] if self.last_feet is None else self.last_feet
+        prior_support = support[0] if self.last_support is None else self.last_support
+        weights = np.minimum(support, np.vstack((prior_support, support[:-1])))
+        travel = np.diff(centers, axis=0, prepend=previous[None])
+        shift = -(weights[..., None] * travel).sum(axis=1)/np.maximum(1., weights.sum(axis=1))[:, None]
+        # Correct mild sliding without converting a mistaken contact into a large velocity command.
+        shift *= np.minimum(1., (.35/POLICY_HZ)/np.maximum(np.linalg.norm(shift, axis=1), 1e-12))[:, None]
+        if drive_speed > 0.:
+            # Limit the loss of forward progress on fast travel, where both low feet
+            # can briefly look planted despite substantial heel/toe motion.
+            delta = np.diff(sampled[:, :2], axis=0)
+            direction = np.vstack((delta[:1], delta))
+            direction /= np.maximum(np.linalg.norm(direction, axis=1, keepdims=True), 1e-12)
+            along = (shift*direction).sum(axis=1)
+            shift += np.maximum(0., -along - .05*drive_speed/POLICY_HZ)[:, None]*direction
+        correction = self.translation_correction + np.cumsum(shift, axis=0)
+        sampled[:, :2] += correction
+        # Forecasts overlap. Only the current tick can change the committed correction.
+        self.translation_correction = correction[0].copy()
+        self.last_support, self.last_feet = support[0].copy(), centers[0].copy()
+
+    def plan(self, command, *, dense_offsets=None, measured_state=None):
         """Advance to this policy sample and forecast using its held body-frame command."""
         offsets = self.offsets if dense_offsets is None else dense_offsets
         from .learned_motion import HeadingCommand
@@ -62,6 +96,8 @@ class ReferencePlanner:
         base_tick, fraction = divmod(self.frame*self.source_hz, POLICY_HZ)
         self.playback.advance_reference(self.previous_command, base_tick-self.tick)
         self.tick = base_tick
+        if measured_state is not None:
+            self.playback.correct_from_measurement(measured_state)
 
         # At times between two source ticks, both current-pose brackets still
         # belong to the previous command. Apply the update at the next source tick.
@@ -84,6 +120,8 @@ class ReferencePlanner:
         sampled[:, 3:7] = rotation.as_quat(scalar_first=True)
 
         lo, hi = offsets-1, offsets+1
+        if self.clearance is not None:
+            self.stabilize_feet(sampled, np.linalg.norm(command.drive if isinstance(command, HeadingCommand) else command[:2]))
         derivative = (sampled[hi]-sampled[lo])*(POLICY_HZ/2.)
         angular = (rotation[hi]*rotation[lo].inv()).as_rotvec()*(POLICY_HZ/2.)
         self.frame += 1
@@ -118,8 +156,8 @@ def main():
 
     robot = Robot()
     if args.lmm:
-        from .learned_motion import LearnedPlayback
-        playback = LearnedPlayback(args.lmm, robot)
+        from .learned_motion import load_playback
+        playback = load_playback(args.lmm, robot)
     else:
         clips = [(upstream_clip_name(c), c["frames"]) for c in upstream_clips(args.upstream_roban)]
         playback = NativePlayback(*args.s17_search_library, robot=robot, clips=clips)

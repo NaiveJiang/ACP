@@ -25,7 +25,7 @@ TARGET_RGBA = [(0.9, 0.2, 0.2, 0.9), (0.2, 0.4, 0.95, 0.9), (1.0, 0.55, 0.1, 0.9
                (0.2, 0.8, 0.3, 0.9), (0.6, 0.3, 0.8, 0.9), (0.6, 0.3, 0.8, 0.9), (0.95, 0.85, 0.2, 0.9)]  # fmt: skip
 
 
-def scene_xml(boxes: np.ndarray, *, primitive_soles: bool = False) -> str:
+def scene_xml(boxes: np.ndarray, *, primitive_soles: bool = False, show_ghost: bool = True) -> str:
     """The selected robot, a ghost copy (prefix ``ref_``), a floor and boxes (K, 9)."""
     spec = get_spec(primitive_soles=True) if primitive_soles else get_spec()
     root = ET.fromstring(spec.to_xml())
@@ -70,7 +70,7 @@ def scene_xml(boxes: np.ndarray, *, primitive_soles: bool = False) -> str:
             yaw = np.arctan2(s, c)
             extra.append(f'<geom name="box{k}" type="box" size="{hx} {hy} {hz}" pos="{cx} {cy} {top - hz}" '
                          f'quat="{np.cos(yaw / 2)} 0 0 {np.sin(yaw / 2)}" rgba="0.62 0.55 0.45 1" contype="0" conaffinity="0"/>')  # fmt: skip
-    xml = xml.replace("</worldbody>", ghost + "\n".join(extra) + "</worldbody>")
+    xml = xml.replace("</worldbody>", (ghost if show_ghost else "") + "\n".join(extra) + "</worldbody>")
     if hf_assets:
         xml=xml.replace("</asset>","\n".join(hf_assets)+"</asset>")
     assets = ('<texture name="sky" type="skybox" builtin="gradient" rgb1="0.85 0.9 0.97" rgb2="0.55 0.65 0.8" width="256" height="256"/>'

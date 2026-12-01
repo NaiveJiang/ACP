@@ -98,6 +98,9 @@ class Gamepad:
         self.start_pressed = pressed
         return edge
 
+    def left_stick_pressed(self):
+        return self.sdl.SDL_GetGamepadButton(self.handle, 7)  # SDL_GAMEPAD_BUTTON_LEFT_STICK
+
     def motion_matching_buttons(self):
         walk = self.a_pressed  # South button, sampled by read().
         orbit = self.sdl.SDL_GetGamepadAxis(self.handle, self._RIGHT_TRIGGER) > .425*32767

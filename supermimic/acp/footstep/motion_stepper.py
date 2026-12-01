@@ -218,7 +218,10 @@ def main():
         parser.error("Need consecutive training and held-out windows at this window length")
     sampling = None
     if stored.get("balance_clips"):
-        sampling = torch.as_tensor(clip_sampling_weights(clip[training]), dtype=torch.float32, device=args.device)
+        clip_ids = clip[training]
+        source_groups = stored.get("source_groups")
+        groups = np.asarray(source_groups)[clip_ids] if source_groups is not None else clip_ids
+        sampling = torch.as_tensor(clip_sampling_weights(groups), dtype=torch.float32, device=args.device)
     validation = torch.as_tensor(rng.choice(val, size=min(args.eval_frames, len(val)), replace=False),
                                  device=args.device)
     training_states = state[torch.as_tensor(np.flatnonzero(train_mask), device=args.device)]

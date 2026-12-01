@@ -25,16 +25,24 @@ def load_checkpoint(path, **kwargs):
             checkpoint[key] = relocate(checkpoint[key])
     saved = checkpoint.get("robot")
     args = checkpoint.get("args", {})
-    expected = metadata(s17_actuators=args.get("s17_actuators", False),
-                        primitive_soles=args.get("primitive_soles", False),
+    profile = dict(s17_actuators=args.get("s17_actuators", False),
+                        lejulab_physics=args.get("lejulab_physics", False),
+                     primitive_soles=args.get("primitive_soles", False),
                         legacy_primitive_soles=(
                             saved is not None and "primitive_sole" in saved
                             and "primitive_mjcf_sha256" not in saved
                         ))
+    expected = metadata(**profile)
     if saved is None:
         if ROBOT_ID != "g1":
             raise ValueError(f"{path}: checkpoint has no robot metadata; cannot load as {ROBOT_ID}")
     elif saved.get("fingerprint") != expected["fingerprint"]:
+        # Both historical explicit-PD profiles used 0.02 passive damping.
+        if ROBOT_ID == "roban" and any(
+            saved == metadata(**profile, legacy_armature=legacy_armature, legacy_passive_damping=True)
+            for legacy_armature in (False, True)
+        ):
+            return checkpoint
         raise ValueError(f"{path}: incompatible robot/control/contact definition ({saved.get('id')} vs {ROBOT_ID})")
     return checkpoint
 
@@ -42,5 +50,6 @@ def load_checkpoint(path, **kwargs):
 def save_checkpoint(checkpoint, path, **kwargs):
     args = checkpoint.get("args", {})
     robot = metadata(s17_actuators=args.get("s17_actuators", False),
+                     lejulab_physics=args.get("lejulab_physics", False),
                      primitive_soles=args.get("primitive_soles", False))
     torch.save({**checkpoint, "robot": robot}, path, **kwargs)

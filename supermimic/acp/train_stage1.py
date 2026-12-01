@@ -91,8 +91,11 @@ parser.add_argument("--ground_friction_range", type=float, nargs=2, metavar=("LO
 parser.add_argument("--box_friction_range", type=float, nargs=2, metavar=("LOW", "HIGH"))
 parser.add_argument("--s17_actuators", action="store_true",
                     help="Use the native S17 gains, torque-speed curves and target delay")
+parser.add_argument("--swing_clearance_weight", type=float, default=0.0,
+                    help="Flat-floor S17 reference swing-foot height shortfall cost")
 parser.add_argument("--self_collision_weight", type=float, default=0.0,
                     help="Enable RoBan self-contact and penalize mesh overlap in Mimic")
+parser.add_argument("--lejulab_physics", action="store_true", help="Use nominal platform S17 LMM dynamics on flat ground")
 parser.add_argument("--primitive_soles", action="store_true",
                     help="Use two cylinders and a box per RoBan sole at the mesh height")
 parser.add_argument("--blink_reset_sampling", action=argparse.BooleanOptionalAction,
@@ -102,6 +105,9 @@ parser.add_argument("--probe_share", type=float, default=0.15)
 parser.add_argument("--start_reset_fraction", type=float, default=0.30)
 parser.add_argument("--probe_start", type=int, default=1000)
 parser.add_argument("--probe_every", type=int, default=125)
+parser.add_argument("--probe_mode", choices=("tiled", "full"), default="tiled",
+                    help="Interleave bounded EMA probes with updates, or use the original blocking full rollouts")
+parser.add_argument("--probe_tile_frames", type=int, default=300)
 parser.add_argument("--probe_envs", type=int, default=16)
 parser.add_argument("--probe_preceding_bins", type=int, default=2)
 args = parser.parse_args()
@@ -133,7 +139,7 @@ if args.blink_reset_sampling and (
 for fraction in (args.failure_reset_share, args.probe_share, args.start_reset_fraction):
     if not 0 <= fraction <= 1:
         parser.error("Reset mixture probabilities must be in [0, 1]")
-if min(args.probe_every, args.probe_envs) < 1 or min(
+if min(args.probe_every, args.probe_envs, args.probe_tile_frames) < 1 or min(
     args.probe_start, args.probe_preceding_bins
 ) < 0:
     parser.error("Invalid EMA probe schedule or lookback")
@@ -149,7 +155,7 @@ import torch.nn as nn
 import supermimic.acp.networks as networks
 from supermimic.acp.buffer import ReplayBuffer
 from supermimic.acp.blink_learning_rate import BlinkActorRate
-from supermimic.acp.blink_probe import BlinkProbe, isolated_probe_rng
+from supermimic.acp.blink_probe import BlinkProbe, TiledBlinkProbe, isolated_probe_rng
 from supermimic.acp.blink_reset_sampling import BlinkResetCfg
 from supermimic.acp.blink_wm_mirror import BlinkWindowMirror
 from supermimic.acp.env import DECIMATION, TrackingSim, validate_surface_friction
@@ -157,7 +163,7 @@ from supermimic.acp.robot import MOTION_DIR, NUM_J, ROBOT_ID, default_joint_pos_
 from supermimic.acp.s17_actuation import DELAY_STEPS, append_targets
 from supermimic.acp.kinematics import RobotKinematics
 from supermimic.acp.mdp import INV_DIM, MAX_STEP_REWARD, MDP, OBS_DIM, RewardCfg, normalize_xi, unflatten_state
-from supermimic.acp.motion import CONTROL_DT, MotionLib
+from supermimic.acp.motion import BIN_FRAMES, CONTROL_DT, MotionLib
 from supermimic.acp.networks import Critic, Policy, WorldModel
 from supermimic.acp.wm_training import UpdateGuard, regression_loss, rollout
 from supermimic.acp.sim_numerics import TransitionGuard
@@ -192,8 +198,16 @@ if not math.isfinite(args.self_collision_weight) or args.self_collision_weight <
     parser.error("--self_collision_weight must be finite and nonnegative")
 if args.self_collision_weight and (ROBOT_ID != "roban" or not reference_task):
     parser.error("--self_collision_weight requires the RoBan BlinkMimic reference task")
+if args.lejulab_physics:
+    if args.s17_actuators or independent_friction:
+        parser.error("--lejulab_physics uses undelayed LMM PD and nominal contact friction")
+    args.primitive_soles = True
 if args.primitive_soles and (ROBOT_ID != "roban" or not reference_task):
     parser.error("--primitive_soles requires the RoBan BlinkMimic reference task")
+if not math.isfinite(args.swing_clearance_weight) or args.swing_clearance_weight < 0:
+    parser.error("--swing_clearance_weight must be finite and nonnegative")
+if args.swing_clearance_weight and not (args.lejulab_physics and reference_task and ROBOT_ID == "roban"):
+    parser.error("--swing_clearance_weight requires the flat-ground LejuLab S17 reference task")
 delay_steps = DELAY_STEPS if args.s17_actuators else 0
 networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
 dev = "cuda:0"
@@ -206,6 +220,7 @@ motion = MotionLib.from_dir(motion_dir, kin, dev)
 mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev),
           RewardCfg(w_knee_tracking=args.knee_tracking_weight,
                     w_self_collision=args.self_collision_weight,
+                    w_swing_clearance=args.swing_clearance_weight,
                     local_reference_root=args.reference_root == "local",
                     body_reference=args.reference_root == "body-heading"),
           independent_surface_friction=independent_friction, delay_steps=delay_steps)
@@ -246,10 +261,14 @@ if args.resume or args.init:
     for key in ("ground_friction_range", "box_friction_range"):
         if ck["args"].get(key) != getattr(args, key):
             raise ValueError(f"Checkpoint {key} differs from the requested run")
+    if args.resume and ck["args"].get("swing_clearance_weight", 0.0) != args.swing_clearance_weight:
+        raise ValueError("Changing the swing clearance reward requires --init")
     if args.resume and ck["args"].get("knee_tracking_weight", 0.0) != args.knee_tracking_weight:
         raise ValueError("Checkpoint knee tracking weight differs from the requested run")
     if args.resume and ck["args"].get("self_collision_weight", 0.0) != args.self_collision_weight:
         raise ValueError("Checkpoint self-collision weight differs from the requested run")
+    if args.resume and ck["args"].get("lejulab_physics", False) != args.lejulab_physics:
+        raise ValueError("Resuming requires the original LejuLab physics setting")
     if args.resume and ck["args"].get("primitive_soles", False) != args.primitive_soles:
         raise ValueError("Checkpoint sole collision geometry differs from the requested run")
     if ck["args"].get("learner", "supermimic") != args.learner:
@@ -444,6 +463,7 @@ env_options = {
     "ground_friction_range": args.ground_friction_range,
     "box_friction_range": args.box_friction_range,
     "primitive_soles": args.primitive_soles,
+    "lejulab_physics": args.lejulab_physics,
 }
 reset_cfg = (
     BlinkResetCfg(args.failure_reset_share, args.probe_share, args.start_reset_fraction)
@@ -457,6 +477,9 @@ env = TrackingSim(
 )
 sampler = env.blink_sampler
 probe = None
+probe_steps_per_update = math.ceil((args.probe_tile_frames + 2 * BIN_FRAMES) / args.probe_every)
+# On resume, repeat an interrupted batch of tiles at the next scheduled probe.
+next_probe_sweep = ck.get("next_probe_sweep", 0) if args.resume else 0
 if sampler is not None:
     if args.resume and "blink_reset" in ck:
         sampler.load_state_dict(ck["blink_reset"])
@@ -466,6 +489,10 @@ if sampler is not None:
         print("Checkpoint predates Blink reset sampling; accumulating new statistics",
               flush=True)
     print(f"Blink reset sampling enabled: {reset_cfg}", flush=True)
+    if args.probe_share and args.probe_mode == "tiled":
+        print(f"EMA probe: {args.probe_envs} windows of up to {args.probe_tile_frames} frames "
+              f"+ {2 * BIN_FRAMES} lead-in, {probe_steps_per_update} steps per learner iteration "
+              f"on a separate CUDA stream", flush=True)
 if args.start_from_beginning:
     env.phase.zero_()  # checkpoint/logged start phases must reflect the enforced first-frame reset
     assert torch.equal(env.f, motion.clip_start[motion.clip_id[env.f]])
@@ -593,10 +620,29 @@ for it in range(start_it, args.iterations):
                     independent_surface_friction=independent_friction,
                     delay_steps=delay_steps,
                 )
-                probe = BlinkProbe(args.probe_envs, probe_mdp, ctc_cfg, env_options)
-            failures = probe.run(pi_ema)
-        sampler.set_focus(failures, args.probe_preceding_bins)
-        print(f"Blink EMA probe at {it + 1}: {len(failures)} failures", flush=True)
+                if args.probe_mode == "full":
+                    probe = BlinkProbe(args.probe_envs, probe_mdp, ctc_cfg, env_options)
+                else:
+                    probe = TiledBlinkProbe(args.probe_envs, probe_mdp, ctc_cfg, env_options,
+                                            args.seed, args.probe_tile_frames)
+            if args.probe_mode == "full":
+                failures = probe.run(pi_ema)
+                sampler.set_focus(failures, args.probe_preceding_bins)
+                print(f"Blink EMA probe at {it + 1}: {len(failures)} failures", flush=True)
+            else:
+                # With a short interval the previous sweep's final chunk can
+                # still be in flight. Consume its labels before starting another.
+                failures = probe.collect(wait=True)
+                if failures is not None:
+                    sampler.set_focus(failures, args.probe_preceding_bins)
+                    next_probe_sweep += 1
+                probe.start(pi_ema, next_probe_sweep)
+    if probe is not None and args.probe_mode == "tiled":
+        failures = probe.advance(probe_steps_per_update)
+        if failures is not None:
+            sampler.set_focus(failures, args.probe_preceding_bins)
+            next_probe_sweep += 1
+            print(f"Blink tiled EMA probe complete at {it + 1}: {len(failures)} failures", flush=True)
     if (it + 1) % args.log_every == 0:
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
         total = lambda k: float(sum(float(v) for v in stats[k]))  # noqa: E731
@@ -649,6 +695,8 @@ for it in range(start_it, args.iterations):
             ck["ctc_cfg"] = None
         if sampler is not None:
             ck["blink_reset"] = sampler.state_dict()
+            if args.probe_mode == "tiled":
+                ck["next_probe_sweep"] = next_probe_sweep
         if actor_rate is not None:
             ck["blink_actor_rate"] = actor_rate.state_dict()
         last = os.path.join(args.log_dir, "last.pt")

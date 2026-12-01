@@ -289,6 +289,74 @@ A 慢走，Start 重置，空格暂停。
 右杆设定方向基准的版本。`--gamepad-mode legacy` 可使用右杆指定航向、
 LT 锁航向和 RT 配合右杆转镜头的版本。
 
+#### 连续角度 LMM 实验
+
+`run_lmm_continuous.sh` 使用已训练的 Frax S17 Codec 和 Stepper 初始化，
+依据参考片段的实测转角和速度构造连续条件。训练让 Projector 残差和 Stepper
+一起展开预测，比较关节、根轨迹、脚底触地、支撑脚移动和脚底碰撞几何的
+穿地量。Codec 权重固定。原始动作与镜像动作共用时间划分。
+
+```bash
+bash run_lmm_continuous.sh --out logs/roban_lmm_continuous_001 --steps 6000
+
+bash run_lmm_continuous.sh --out logs/roban_lmm_continuous_settle_002 \
+  --init logs/roban_lmm_continuous_001/model/continuous.pt --window 121 --steps 3000
+
+bash play_lmm_tracker.sh --reference-only --gamepad \
+  --lmm logs/roban_lmm_continuous_settle_002/model
+
+bash play_lmm_tracker.sh --reference-only --scripted --seconds 3 \
+  --lmm logs/roban_lmm_continuous_settle_002/model \
+  --heading-switch 0.5 0 0 105
+```
+
+`--heading-switch` 接收时间、目标本体 `vx`、`vy` 和有符号相对角度（度）。
+六个未来参考时刻沿用原播放器的接口。闭环验证时配独立训练的
+`body-heading` 跟踪器，例如 `logs/roban_lafan1_frax_s17_body_heading_002/last.pt`。
+可加 `--lmm-feedback` 把 MuJoCo 当前基座与关节状态编码回 LMM，再预测未来帧。
+从未保存特征尺度的连续 LMM checkpoint 读取时，同时指定
+`--lmm-feedback-base logs/roban_lmm_frax_s17_002/model`。
+单独播放连续 LMM 时会先检查 30 秒零指令展开。反馈播放需要加载跟踪器。
+
+若要加入完整 LaFAN1 里的原地、行走和跑动转向示范，使用以下参数续训。
+训练会从 30 Hz 原始序列重采样并加入镜像，继续使用原 Codec 的特征尺度。
+输入仍是速度和连续相对航向，训练标签来自后续真实动作。
+
+```bash
+bash run_lmm_continuous.sh --out logs/roban_lmm_continuous_lafan_001 \
+  --init logs/roban_lmm_continuous_settle_002/model/continuous.pt \
+  --lafan-data data/roban_lafan1_frax_s17_001 \
+  --lafan-takes walk1_subject1 walk2_subject1 walk3_subject1 run2_subject1 \
+  --window 121 --steps 3000 --pivot-foot-weight 1.5 --idle-stability-weight 1.2
+```
+
+#### 本体反馈 LMM
+
+每个控制步把最近 8 帧实测本体状态和当前速度指令送入 LMM，直接预测
+六个未来参考时刻。训练先用 Frax 控制器 rollout 中对齐的实测状态和
+原始 Frax 参考做监督，可再经过固定跟踪器和固定世界模型做短时想象续训。
+离线 rollout 的速度标签由参考动作推得。
+用 `tools.collect_feedback_commands` 另采三类命令对齐的观测，可以分别记录
+站立与起停、`--pivots-only` 定角转身、`--lafan-pivots` 的真实单步参考。
+训练时通过 `--command-capture DIR [DIR ...]` 混合这些数据。
+
+```bash
+export ACP_ROBOT=roban
+export ACP_ROBAN_DESCRIPTION="$HOME/kuavo_amp_mjlab/src/mjlab/asset_zoo/robots/biped_s17_ver"
+ckpt=logs/roban_lafan1_frax_s17_body_heading_002/last.pt
+out=logs/roban_feedback_lmm_new
+.venv_footstep/bin/python -m supermimic.acp.footstep.train_feedback_lmm \
+  --capture logs/frax_lmm_rollout_full_7uhX0U/capture --controller "$ckpt" \
+  --out "$out" --steps 2400 --world-model-steps 80
+
+MUJOCO_GL=egl .venv_footstep/bin/python -m tools.evaluate_feedback_turns \
+  --lmm "$out" --controller "$ckpt" --angles 0 60 90 -90 180
+```
+
+评估想象续训的权重时，给评估器加 `--imagined`。播放使用
+`play_lmm_tracker.sh --lmm "$out" --checkpoint "$ckpt"`，可加
+`--imagined-lmm` 选择想象续训权重。
+
 #### 方案 1 联合续训
 
 平地全身跟踪可用 `--reference_root body-heading` 从头训练。每个参考时刻
@@ -327,6 +395,26 @@ bash run_joint_lmm.sh \
 最新配对权重，`best/` 保存通过该验证选择的权重，`train.jsonl` 记录
 基线和续训结果。全身跟踪器的部署权重使用 EMA。
 
+全向手柄模式用 `--gamepad-mode omnidirectional` 训练，采样沿用播放器的
+本体系速度、角速度和定角度转身逻辑。奖励比较本体系速度、航向、角速度，
+并用实测承重计算脚底滑动项。全向验证包含急停、连续变向和左右掉头。
+验证中出现基线没有的倒地时，该权重保留在 `last/`，`best/` 继续沿用
+此前选中的配对。
+
+```bash
+bash run_joint_lmm.sh \
+  --lmm logs/roban_lmm_frax_s17_002/model \
+  --checkpoint logs/roban_lafan1_frax_s17_body_heading_002/last.pt \
+  --root-reference body-heading --gamepad-mode omnidirectional \
+  --out logs/roban_lmm_joint_body_heading_omni_001 --iterations 120
+```
+
+可用 `--rollout-workers 2` 在同一张 CUDA 卡上并行采集闭环回合。每个进程
+独立持有一份 MuJoCo Warp 仿真，每轮共享本轮权重，采集完再由主进程统一
+更新。默认 `--rollout-workers 1`。比较吞吐时用相同的初始权重、回合数、
+回合时长和训练种子，查看 `train.jsonl` 的 `rollout_s`、`wall_s` 和每轮
+实际控制步数。训练前验证负责初始化采样进程。
+
 ```bash
 bash play_lmm_tracker.sh --gamepad \
   --lmm logs/roban_lmm_joint_local_001/best/model \
@@ -334,6 +422,31 @@ bash play_lmm_tracker.sh --gamepad \
 ```
 
 ## Frax upstream 闭环采集与方案 2
+
+### 用闭环 rollout 训练全身 LMM
+
+用 `collect_frax_upstream.sh` 生成完整的 Frax 采集目录后，可按原始动作意图和
+实测运动生成 60 Hz 的 LMM 动作库。转换报告 `quality.json` 记录各段的航向、
+直行横向速度和承重脚滑动筛选结果。Codec 和 Stepper 读实际姿态、速度和
+接触；Projector 用原始参考得到指令，并从通过筛选的实测动作中选择标签。
+采样和验证划分均考虑原始动作来源。镜像和切窗随同一个源动作划分。
+
+```bash
+export ACP_ROBOT=roban
+export ACP_ROBAN_DESCRIPTION="$HOME/kuavo_amp_mjlab/src/mjlab/asset_zoo/robots/biped_s17_ver"
+.venv_footstep/bin/python -m supermimic.acp.footstep.rollout_library \
+  --capture data/roban_frax_upstream_contacts_001 \
+  --upstream-roban logs/motion_matching_upstream_roban_frax_001 \
+  --out data/roban_lmm_frax_rollout_s17_001
+
+bash run_lmm_frax.sh --check-only --stepper-window 100 \
+  --upstream-roban data/roban_lmm_frax_rollout_s17_001
+bash run_lmm_frax.sh --stepper-window 100 \
+  --upstream-roban data/roban_lmm_frax_rollout_s17_001 \
+  --out logs/roban_lmm_frax_rollout_s17_001
+```
+
+### 采集 Frax upstream
 
 全身跟踪器训练完成后，直接指定参考跟踪器的 checkpoint 和新的输出目录。
 

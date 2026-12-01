@@ -12,9 +12,12 @@ import time
 import numpy as np
 import torch
 
+from .imagined_reference import FILE as REFERENCE_FEEDBACK, ReferenceFeedback
 from .gamepad import Gamepad
-from .learned_motion import BoundedHeadingCommand, HeadingCommand, LearnedPlayback, checksum
-from .motion_matching import Robot
+from .feedback_lmm import FILE as FEEDBACK_WEIGHTS, FeedbackPlayback
+from .learned_motion import BoundedHeadingCommand, HeadingCommand, LearnedPlayback, checksum, load_playback
+from .motion_matching import Robot, upstream_clips, upstream_clip_name
+from .native_search import NativeTrackerPlayback
 from .s17_alignment import spring_angle
 from .reference_planner import ReferencePlanner
 from .. import networks
@@ -95,6 +98,7 @@ class GamepadSteering:
 
 
 class OmnidirectionalSteering(GamepadSteering):
+    max_reverse_speed = .8  # m/s in the robot body frame
     trigger_threshold = .20
     trigger_release = .15
     turn_tolerance = math.radians(3.)
@@ -110,14 +114,36 @@ class OmnidirectionalSteering(GamepadSteering):
         self.trigger_side = None
         self.trigger_peak = 0.
 
-    def update_omnidirectional(self, axes, *, walk, robot_yaw, dpad, triggers):
+    def update_omnidirectional(self, axes, *, walk, robot_yaw, dpad, triggers, preserve_drive_angle=False):
         self.yaw += math.remainder(robot_yaw - self.last_yaw, math.tau)
         self.last_yaw = robot_yaw
         forward = self.forward_speed(walk)
         stick = np.asarray(axes[:2])
         radius = np.linalg.norm(stick)
-        drive = (min(1., radius)**2 / radius * stick * [forward, 1.15 + (.75 - 1.15) * self.walk]
-                 if radius > self.deadzone else np.zeros(2))
+        if stick[0] < 0:
+            forward = min(forward, self.max_reverse_speed)
+        side_speed = 1.15 + (.75 - 1.15) * self.walk
+        if preserve_drive_angle:
+            throttle = float(np.clip((radius - .55) / .45, 0., 1.))
+            side_speed += .60 * (1. - self.walk) * throttle**2 * (3. - 2. * throttle)
+        limits = np.array([forward, side_speed])
+        drive = np.zeros(2)
+        if radius > self.deadzone:
+            direction = stick / radius
+            if preserve_drive_angle and direction[0] > 0:
+                # Taper to the strafe limit beyond 45 degrees; boost only strong forward diagonals.
+                angle = math.atan2(abs(direction[1]), direction[0])
+                t = max(0., angle / (math.pi / 4.) - 1.)
+                blend = t * t * (3. - 2. * t)
+                scale = forward + blend * (limits[1] - forward)
+                throttle = np.clip((radius - .75) / .25, 0., 1.)
+                boost = throttle**2 * (3. - 2. * throttle) * math.sin(2. * angle)**2
+                scale += .25 * (1. - self.walk) * boost
+            elif preserve_drive_angle:
+                scale = 1. / np.linalg.norm(direction / limits)
+            else:
+                scale = limits
+            drive = min(1., radius)**2 * direction * scale
         manual_turn = axes[2]
         previous_dpad, self.dpad = self.dpad, dpad
         threshold = self.trigger_release if self.trigger_pressed else self.trigger_threshold
@@ -149,6 +175,22 @@ class OmnidirectionalSteering(GamepadSteering):
         error = float(np.clip(remaining, -math.pi, math.pi))
         return HeadingCommand(tuple(drive), robot_yaw + error, self.turn_speed, error)
 
+    def native_request(self, axes, *, walk, robot_yaw, dpad, triggers):
+        """Translate one robot-gamepad tick for the S17 native matcher."""
+        command = self.update_omnidirectional(axes, walk=walk, robot_yaw=robot_yaw,
+                                              dpad=dpad, triggers=triggers, preserve_drive_angle=True)
+        request = self.reference_command(command)
+        if isinstance(request, BoundedHeadingCommand):
+            return np.r_[request.drive, 0.], (robot_yaw, request.heading - self.yaw)
+        return request, None
+
+    def replay_half_turn(self, forward_speed, sign, pressed, yaw):
+        """Run-stick forward, pulse D-pad down for left or full RT for right."""
+        axes = (math.sqrt(forward_speed / self.run_speed), 0., 0.)
+        return self.native_request(axes, walk=False, robot_yaw=yaw,
+                                   dpad=(False, False, pressed and sign > 0),
+                                   triggers=(0., float(pressed and sign < 0)))
+
     def start_turn(self, angle):
         self.target_yaw = self.turn_origin + angle
         self.completed_yaw = None
@@ -157,6 +199,10 @@ class OmnidirectionalSteering(GamepadSteering):
         self.turn_ticks = math.ceil((2. + 2. * abs(angle) / self.turn_speed) / CONTROL_DT)
 
     def reference_command(self, command):
+        # A completed turn may hold the idle pose. A new body-frame drive
+        # must use the ordinary translation query, including after release.
+        if self.target_yaw is None and self.completed_yaw is not None and np.any(command[:2]):
+            self.completed_yaw = None
         goal = self.target_yaw if self.target_yaw is not None else self.completed_yaw
         if goal is None:
             return command
@@ -199,14 +245,27 @@ class LiveMDP(MDP):
         return (value, None) if return_self_overlap else value
 
 
-def initial_motion(planner, robot, kin, device):
-    pose = planner.playback.forecast_reference(np.zeros(3), 0)[:, planner.columns]
+def initial_motion(pose, robot, kin, device):
     with TemporaryDirectory(prefix="roban-lmm-live-") as directory:
         path = Path(directory) / "standing_motion.npz"
         np.savez(path, fps=50., joint_names=robot.joints, robot_id=ROBOT_ID,
                  joint_pos=np.repeat(pose, 2, axis=0).astype(np.float32))
         np.save(Path(directory) / "standing_terrain.npy", np.empty((0, 1, 10), dtype=np.float32))
         return MotionLib([str(path)], kin, device, root=directory)
+
+
+def root_body_errors(kin, actual_q, reference_q, actual_R, reference_R):
+    """SO(3) root angle in degrees and per-link root-local distance in cm."""
+    relative = actual_R.transpose(-1, -2) @ reference_R
+    cosine = (relative.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2
+    angle = cosine.clamp(-1, 1).acos().rad2deg()
+    # FK with the identity root expresses each pose in its own root frame.
+    joints = torch.cat((actual_q, reference_q))
+    zero = joints.new_zeros(len(joints), 3)
+    identity = torch.eye(3, device=joints.device, dtype=joints.dtype).expand(len(joints), 3, 3)
+    positions = kin.forward(zero, identity, zero, zero, joints, torch.zeros_like(joints))[0]
+    actual, reference = positions.chunk(2)
+    return angle, (actual - reference).norm(dim=-1) * 100
 
 
 def body_yaw(state):
@@ -220,23 +279,28 @@ def stop_playback(signum, frame):
 
 @dataclass
 class LiveTracker:
-    playback: LearnedPlayback
+    playback: LearnedPlayback | FeedbackPlayback
     task: ReferenceTask
     policy: torch.nn.Module
     env: TrackingSim
     checkpoint: dict
+    reference_feedback: ReferenceFeedback | None = None
 
     def reset(self):
         device = self.env.device
         ids = torch.zeros(1, dtype=torch.long, device=device)
-        seed = self.playback.seed_state
-        self.playback.state = seed
         self.env.reset(ids, frames=ids)
         self.env.done_eval.zero_()
         self.env.failed_eval.zero_()
+        if isinstance(self.playback, FeedbackPlayback):
+            return self.playback.reset()
+        if isinstance(self.playback, NativeTrackerPlayback):
+            self.playback.reset()
+        else:
+            self.playback.state = self.playback.seed_state
         return ReferencePlanner(self.playback, offsets=self.task.cfg.offsets)
 
-    def command(self, state, fields):
+    def command(self, state, fields, history=None):
         components = fields.components()
         if self.task.cfg.body_reference:
             components = components[1:]
@@ -244,14 +308,22 @@ class LiveTracker:
         if self.task.cfg.body_reference:
             # The simulator's reference buffer still uses the common root/body tuple.
             window = (torch.zeros_like(window[1]), *window)
+        if self.reference_feedback is not None:
+            if history is None:
+                raise ValueError("Imagined LMM playback requires controller observation history")
+            window = self.reference_feedback(self.policy.obs_norm(history), window)
         anchor = None
         if self.task.cfg.root_reference == "local":
             current = window[0].new_tensor(fields.current_pose[:7])[None]
             anchor = (current[:, :3], quat_to_mat(current[:, 3:7]))
         return self.task.command_from_reference(state, window, self.env.boxes(), anchor=anchor), window
 
-    def visible_reference(self, state, fields, fallen):
+    def visible_reference(self, state, fields, fallen, window=None):
         pose = fields.future_pose[0] if fallen else fields.current_pose
+        if self.reference_feedback is not None and window is not None:
+            pose = pose.copy()
+            # Feedback adds the same joint displacement at every reference offset.
+            pose[7:] += window[4][0, 0].detach().cpu().numpy() - fields.future_pose[0, 7:]
         if self.task.cfg.root_reference == "world":
             return pose
         pose = pose.copy()
@@ -281,11 +353,17 @@ class LiveTracker:
         return env.step(self.policy.project_action(action))
 
 
-def load_tracker(checkpoint_path, lmm, device, ema, *, score=False, root_reference="auto"):
+def load_tracker(checkpoint_path, lmm, device, ema, *, score=False, root_reference="auto", imagined_lmm=False, native_args=None):
     checkpoint = load_checkpoint(checkpoint_path, map_location="cpu", weights_only=True)
     check_interface(checkpoint)
-    if (expected := checkpoint.get("lmm_projector_sha256")) is not None and checksum(lmm / "projector.pt") != expected:
-        raise ValueError("Jointly trained controller and LMM projector are from different checkpoints")
+    expected = checkpoint.get("lmm_projector_sha256")
+    if expected is not None and native_args:
+        raise ValueError("Select a standalone full-body controller for native MM")
+    if expected is not None:
+        projector = lmm / "projector.pt"
+        if not projector.is_file() or checksum(projector) != expected:
+            raise ValueError("Jointly trained controller and LMM Projector must use their paired weights. "
+                             "For continuous LMM, use the standalone body-heading controller.")
     settings = checkpoint["args"]
     reference_data = dict(checkpoint["reference_cfg"])
     if root_reference != "auto":
@@ -302,14 +380,34 @@ def load_tracker(checkpoint_path, lmm, device, ema, *, score=False, root_referen
         raise ValueError(f"Checkpoint does not contain {key}")
     networks.AMP_DTYPE = torch.bfloat16 if settings.get("amp") == "bf16" else None
     robot = Robot()
-    playback = LearnedPlayback(lmm, robot)
-    planner = ReferencePlanner(playback, offsets=reference.offsets)
+    if native_args:
+        library, catalogue = native_args
+        clips = [(upstream_clip_name(c), c["frames"]) for c in upstream_clips(catalogue)]
+        playback = NativeTrackerPlayback(*library, robot=robot, clips=clips)
+        import atexit
+        atexit.register(playback.close)
+        planner = ReferencePlanner(playback, offsets=reference.offsets)
+        seed_pose = playback.pose[None, planner.columns]
+    elif (lmm / FEEDBACK_WEIGHTS).is_file():
+        playback = FeedbackPlayback(lmm, device, imagined=imagined_lmm)
+        if (not reference.body_reference or playback.model.offsets != tuple(reference.offsets)
+                or list(robot.joints) != playback.robot_joints
+                or checksum(checkpoint_path) != playback.controller_hash):
+            raise ValueError("Feedback LMM expects its original S17 body-heading tracker and offsets")
+        seed_pose = playback.standing_pose[None]
+    else:
+        if imagined_lmm:
+            raise ValueError("--imagined-lmm requires a trained feedback LMM directory")
+        playback = load_playback(lmm, robot)
+        planner = ReferencePlanner(playback, offsets=reference.offsets)
+        seed_pose = playback.forecast_reference(np.zeros(3), 0)[:, planner.columns]
     kin = RobotKinematics(device)
-    motion = initial_motion(planner, robot, kin, device)
+    motion = initial_motion(seed_pose, robot, kin, device)
     ground, box = evaluation_surface_friction(settings)
     mdp_cls = MDP if score else LiveMDP
     mdp = mdp_cls(kin, motion, torch.tensor(default_joint_pos_list(), device=device),
-                  RewardCfg(w_self_collision=settings.get("self_collision_weight", 0.),
+                  RewardCfg(w_swing_clearance=settings.get("swing_clearance_weight", 0.0),
+                            w_self_collision=settings.get("self_collision_weight", 0.),
                             local_reference_root=reference.root_reference == "local",
                             body_reference=reference.body_reference),
                   independent_surface_friction=ground is not None,
@@ -321,20 +419,43 @@ def load_tracker(checkpoint_path, lmm, device, ema, *, score=False, root_referen
     env = TrackingSim(1, motion, mdp, device, eval_mode=True, reference_reset_action=True,
                       ground_friction_range=None if ground is None else (ground, ground),
                       box_friction_range=None if box is None else (box, box),
+                      lejulab_physics=settings.get("lejulab_physics", False),
                       primitive_soles=settings.get("primitive_soles", False))
-    return LiveTracker(playback, task, policy, env, checkpoint)
+    feedback = None
+    if not native_args and (lmm / REFERENCE_FEEDBACK).is_file():
+        payload = torch.load(lmm / REFERENCE_FEEDBACK, map_location=device, weights_only=True)
+        if (payload["controller_sha256"] != checksum(checkpoint_path)
+                or payload["projector_sha256"] != checksum(lmm / "projector.pt")):
+            raise ValueError("Reference feedback needs its paired projector and controller")
+        feedback = ReferenceFeedback(policy.hist).to(device).eval()
+        feedback.load_state_dict(payload["model"])
+    return LiveTracker(playback, task, policy, env, checkpoint, feedback)
 
 
 def main():
     signal.signal(signal.SIGTERM, stop_playback)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lmm", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--lmm", type=Path)
+    source.add_argument("--upstream-roban", type=Path)
+    parser.add_argument("--s17-search-library", nargs=3, type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--phase-feedback", type=Path, help="Learned timing correction for the original three-network LMM")
+    parser.add_argument("--imagined-lmm", action="store_true", help="Load world-model-refined feedback LMM weights")
+    parser.add_argument("--lmm-feedback", action="store_true",
+                        help="Correct continuous LMM with simulated robot state before predicting each window")
+    parser.add_argument("--lmm-feedback-base", type=Path,
+                        help="Original codec-compatible LMM for old continuous checkpoints without feature scale")
+    parser.add_argument("--reference-only", action="store_true", help="Play the LMM pose using kinematics only")
+    parser.add_argument("--ground-preview", action="store_true",
+                        help="Lift the displayed reference vertically to clear the flat floor")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--gamepad", action="store_true", help="Read an SDL gamepad (default)")
     mode.add_argument("--scripted", action="store_true", help="Use the given velocity/switches for a repeatable test")
     parser.add_argument("--gamepad-mode", choices=("omnidirectional", "direction-basis", "legacy"),
                         default="omnidirectional")
+    parser.add_argument("--mm-stick", action="store_true",
+                        help="Use the classic S17 robot gamepad translation curve for a matched-input comparison")
     parser.add_argument("--gamepad-library")
     parser.add_argument("--gamepad-wait", type=float, default=10.)
     parser.add_argument("--walk-speed", type=float, default=.72)
@@ -344,12 +465,35 @@ def main():
     parser.add_argument("--velocity", type=float, nargs=3, default=(0., 0., 0.))
     parser.add_argument("--switch", type=float, nargs=4, action="append", default=[],
                         metavar=("TIME", "VX", "VY", "WZ"))
+    parser.add_argument("--heading-switch", type=float, nargs=4, action="append", default=[],
+                        metavar=("TIME", "VX", "VY", "DELTA_DEG"),
+                        help="At TIME, request a signed heading change relative to the current yaw")
     parser.add_argument("--seconds", type=float, default=0., help="Use 0 for continuous interactive playback")
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--tracking-report", action="store_true", help="Report 3D root rotation and root-local tracked-body position errors over each second")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--ema", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--root-reference", choices=("auto", "local", "world", "body-heading"), default="auto")
     args = parser.parse_args()
+    if args.upstream_roban:
+        if not args.s17_search_library or args.reference_only or args.gamepad_mode != "omnidirectional" or any(
+                (args.phase_feedback, args.imagined_lmm, args.lmm_feedback, args.lmm_feedback_base)):
+            parser.error("Use --mm-tracker with a standalone tracker and omnidirectional controls")
+        args.mm_stick = not args.scripted
+    if args.tracking_report and args.reference_only:
+        parser.error("--tracking-report requires simulated controller playback")
+    if args.mm_stick and (args.scripted or args.gamepad_mode != "omnidirectional"):
+        parser.error("--mm-stick requires omnidirectional gamepad control")
+    if not args.reference_only and args.checkpoint is None:
+        parser.error("--checkpoint is required for closed-loop tracking")
+    if args.reference_only and ((args.lmm / FEEDBACK_WEIGHTS).is_file() or args.imagined_lmm):
+        parser.error("Feedback LMM requires simulated robot observations; omit --reference-only")
+    if args.lmm_feedback and args.reference_only:
+        parser.error("--lmm-feedback needs simulated robot state; omit --reference-only")
+    if args.lmm_feedback_base and not args.lmm_feedback:
+        parser.error("--lmm-feedback-base requires --lmm-feedback")
+    if args.ground_preview and (not args.reference_only or args.headless):
+        parser.error("--ground-preview requires visible --reference-only playback")
     if args.run_speed is None:
         args.run_speed = 2.2 if args.gamepad_mode == "omnidirectional" else 1.55
     limits = (args.seconds, args.walk_speed, args.run_speed, args.turn_speed, args.deadzone, args.gamepad_wait)
@@ -357,19 +501,20 @@ def main():
             or not 0 < args.walk_speed <= args.run_speed or args.turn_speed <= 0
             or not 0 <= args.deadzone < 1 or args.gamepad_wait < 0):
         parser.error("Invalid speed, dead zone, or duration")
-    if (args.switch or any(args.velocity)) and not args.scripted:
-        parser.error("Use --scripted with velocity commands")
+    if (args.switch or args.heading_switch or any(args.velocity)) and not args.scripted:
+        parser.error("Use --scripted with velocity or heading commands")
     if args.headless and (not args.scripted or args.seconds < CONTROL_DT):
         parser.error("--headless requires --scripted and a positive duration")
     limit = round(args.seconds / CONTROL_DT) if args.seconds else None
     schedule = {}
-    for t, *command in args.switch:
-        if not np.isfinite([t, *command]).all() or t <= 0:
-            parser.error("Switches must contain a positive time and finite commands")
-        tick = round(t / CONTROL_DT)
-        if tick == 0 or tick in schedule or (limit is not None and tick >= limit):
-            parser.error("Switches must be on distinct steps inside playback")
-        schedule[tick] = np.asarray(command)
+    for relative, switches in ((False, args.switch), (True, args.heading_switch)):
+        for t, *command in switches:
+            if not np.isfinite([t, *command]).all() or t <= 0:
+                parser.error("Switches must contain a positive time and finite commands")
+            tick = round(t / CONTROL_DT)
+            if tick == 0 or tick in schedule or (limit is not None and tick >= limit):
+                parser.error("Switches must be on distinct steps inside playback")
+            schedule[tick] = relative, command
     try:
         play(args, schedule, limit)
     except (RuntimeError, ValueError, OSError) as error:
@@ -378,14 +523,46 @@ def main():
 
 @torch.inference_mode()
 def play(args, schedule, limit):
-    torch.set_num_threads(2)
-    tracker = load_tracker(args.checkpoint, args.lmm, args.device, args.ema,
-                           root_reference=getattr(args, "root_reference", "auto"))
-    print(f"Root reference mode: {tracker.task.cfg.root_reference}", flush=True)
-    env, policy = tracker.env, tracker.policy
+    from .continuous_motion import ContinuousPlayback
+
+    torch.set_num_threads(1)
+    clearance = None
+    if args.reference_only:
+        playback = load_playback(args.lmm, Robot())
+        title = "LMM reference | kinematic playback"
+        if (args.lmm / REFERENCE_FEEDBACK).is_file():
+            title += " | nominal (no robot feedback)"
+        if args.ground_preview:
+            from .sole_clearance import SoleClearance
+
+            clearance = SoleClearance(playback.robot)
+            title += " | floor clearance preview"
+    else:
+        tracker = load_tracker(args.checkpoint, args.lmm, args.device, args.ema,
+                               root_reference=args.root_reference, imagined_lmm=args.imagined_lmm,
+                               native_args=(args.s17_search_library, args.upstream_roban) if args.upstream_roban else None)
+        print(f"Root reference mode: {tracker.task.cfg.root_reference}", flush=True)
+        env, policy, playback = tracker.env, tracker.policy, tracker.playback
+        source = "Classic MM" if args.upstream_roban else "LMM"
+        title = f"{source} + S17 controller | {tracker.task.cfg.root_reference} reference"
+    continuous = isinstance(playback, ContinuousPlayback)
+    direct_feedback = isinstance(playback, FeedbackPlayback)
+    if args.phase_feedback:
+        if args.reference_only or type(playback) is not LearnedPlayback or args.lmm_feedback:
+            raise ValueError("Phase feedback requires original LMM weights and a simulated controller")
+        from .phase_feedback import load
+        playback.phase_feedback = load(args.phase_feedback, args.lmm)
+    if args.lmm_feedback:
+        if not continuous:
+            raise ValueError("--lmm-feedback currently supports the continuous LMM")
+        playback.enable_feedback(args.lmm_feedback_base)
+        title += " | robot feedback"
+    elif continuous:
+        playback.check_idle()
     use_direction_basis = not args.scripted and args.gamepad_mode == "direction-basis"
     use_omnidirectional = not args.scripted and args.gamepad_mode == "omnidirectional"
     steering_type = OmnidirectionalSteering if use_omnidirectional else GamepadSteering
+    walk_button = "L3" if args.gamepad_mode == "omnidirectional" else "A"
     steer = steering_type(args.walk_speed, args.run_speed, args.turn_speed, args.deadzone)
     controls = {
         "omnidirectional": "Left: vx/vy  Right X: yaw rate\nD-pad / LT / RT: turn by angle",
@@ -394,8 +571,16 @@ def play(args, schedule, limit):
     }[args.gamepad_mode]
 
     def reset():
+        if args.reference_only:
+            playback.state = playback.seed_state
+            steer.reset(playback.state.yaw)
+            # Kinematic preview only displays the current pose. The next sample
+            # still supplies the travel direction for stance stabilization.
+            if type(playback) is LearnedPlayback:
+                return ReferencePlanner(playback, offsets=(1,))
+            return ReferencePlanner(playback)
         planner = tracker.reset()
-        steer.reset(body_yaw(env.state()))
+        steer.reset(playback.yaw if args.upstream_roban else body_yaw(env.state()))
         return planner
 
     with ExitStack() as stack:
@@ -404,28 +589,37 @@ def play(args, schedule, limit):
             print(f"Waiting for an SDL gamepad ({args.gamepad_wait:g} s)...", flush=True)
             pad = Gamepad(args.gamepad_library, wait=args.gamepad_wait)
             stack.callback(pad.close)
-            print(f"{pad.name}: {controls}, A walk, Start reset", flush=True)
+            print(f"{pad.name}: {controls}, {walk_button} walk, Start reset", flush=True)
         viewer = None
         if not args.headless:
             from ..reference_viewer import ReferenceViewer
 
-            viewer = stack.enter_context(ReferenceViewer(None, env.boxes()[0].cpu().numpy(),
-                                                         primitive_soles=env.primitive_soles))
+            boxes = np.empty((0, 8)) if args.reference_only else env.boxes()[0].cpu().numpy()
+            viewer = stack.enter_context(ReferenceViewer(
+                None, boxes, reference_only=args.reference_only,
+                primitive_soles=False if args.reference_only else env.primitive_soles,
+            ))
         planner = reset()
         history, fallen = None, False
+        neutral_frames = 0
         frame = episode_frame = 0
         command = np.array(args.velocity)
         fields = None
+        tracking_rows = []
         start = time.monotonic()
         while (limit is None or frame < limit) and (viewer is None or viewer.viewer.is_running()):
-            state = env.state()
+            state = None if args.reference_only else env.state()
             if pad:
                 axes, _ = pad.read(full_right=True)
                 if pad.start_edge():
                     planner = reset()
-                    state = env.state()
+                    state = None if args.reference_only else env.state()
                     history, fallen, episode_frame = None, False, 0
+                    neutral_frames = 0
+                    tracking_rows.clear()
                 walk, orbit, zoom = pad.motion_matching_buttons()
+                if use_omnidirectional:
+                    walk = pad.left_stick_pressed()
                 camera_yaw = 0.
                 if viewer is not None:
                     with viewer.viewer.lock():
@@ -440,32 +634,63 @@ def play(args, schedule, limit):
                         cam.distance = float(np.clip(cam.distance + 10 * zoom * CONTROL_DT, .1, 100.))
                         camera_yaw = math.radians(cam.azimuth)
                 if use_omnidirectional:
-                    robot_yaw = body_yaw(state)
+                    robot_yaw = playback.yaw if args.upstream_roban else (playback.state.yaw if args.reference_only else body_yaw(state))
                     dpad, triggers = pad.turning_inputs()
                     command = steer.update_omnidirectional(axes, walk=walk, robot_yaw=robot_yaw,
-                                                           dpad=dpad, triggers=triggers)
+                                                           dpad=dpad, triggers=triggers, preserve_drive_angle=args.mm_stick or getattr(playback, "mm_trajectory", False))
                 elif use_direction_basis:
-                    robot_yaw = body_yaw(state)
+                    robot_yaw = playback.state.yaw if args.reference_only else body_yaw(state)
                     command = steer.update_direction_basis(axes, walk=walk, robot_yaw=robot_yaw)
                 else:
                     command = steer.update(axes, walk=walk, orbit=orbit, hold=pad.hold_heading_pressed(),
                                            camera_yaw=camera_yaw)
             else:
-                command = schedule.get(frame, command)
+                if frame in schedule:
+                    relative, targets = schedule[frame]
+                    command = np.array(targets)
+                    if relative:
+                        yaw = playback.yaw if args.upstream_roban else (body_yaw(state) if playback.yaw is None else playback.yaw) if direct_feedback else planner.playback.state.yaw
+                        if not args.reference_only and not args.upstream_roban:
+                            yaw += math.remainder(body_yaw(state) - yaw, math.tau)
+                        command = BoundedHeadingCommand(tuple(targets[:2]),
+                                                        yaw + math.radians(targets[2]), args.turn_speed)
             display_frame = episode_frame
             if not fallen:
                 reference_command = command
                 if use_omnidirectional:
                     reference_command = steer.reference_command(command)
-                elif use_direction_basis and isinstance(command, HeadingCommand):
+                elif (use_direction_basis and isinstance(command, HeadingCommand)
+                      and not args.reference_only and not direct_feedback):
                     _, error = command.resolve(robot_yaw)
                     reference_command = replace(command, heading=tracker.playback.state.yaw + error)
-                fields = planner.plan(reference_command)
-                obs = env.observe()[:, None]
-                history = obs.expand(-1, policy.hist, -1) if history is None else torch.cat((history[:, 1:], obs), 1)
-                cmd, window = tracker.command(state, fields)
-                transition = tracker.step(policy(history, cmd), window)
-                fallen = bool(transition["term"][0])
+                fields = planner.plan(reference_command,
+                                      measured_state=state if args.phase_feedback or args.lmm_feedback or direct_feedback else None)
+                if continuous or direct_feedback:
+                    ContinuousPlayback.check_window(fields)
+                    neutral = (not isinstance(reference_command, HeadingCommand)
+                               and np.max(np.abs(reference_command)) < .01)
+                    neutral_frames = neutral_frames + 1 if neutral else 0
+                    if neutral_frames >= round(1.8/CONTROL_DT):
+                        ContinuousPlayback.check_neutral(fields, state)
+                if not args.reference_only:
+                    if args.tracking_report:
+                        ref = torch.as_tensor(fields.current_pose, device=state[4].device, dtype=state[4].dtype)
+                        tracking_rows.append((state[4][0].clone(), ref[7:], state[1][0].clone(), quat_to_mat(ref[3:7])))
+                        if len(tracking_rows) == round(1/CONTROL_DT):
+                            kin = tracker.task.mdp.kin
+                            angle, body = root_body_errors(kin, *(torch.stack(x) for x in zip(*tracking_rows)))
+                            by_link = body.mean(0)
+                            worst = int(by_link.argmax())
+                            print(f"Tracking {(episode_frame+1)*CONTROL_DT:.1f}s: root rotation {angle.mean():.1f} deg, "
+                                  f"root-local bodies {by_link.mean():.1f} cm, "
+                                  f"largest mean {kin.body_names[kin.tracked_idx[worst]]} {by_link[worst]:.1f} cm",
+                                  flush=True)
+                            tracking_rows.clear()
+                    obs = env.observe()[:, None]
+                    history = obs.expand(-1, policy.hist, -1) if history is None else torch.cat((history[:, 1:], obs), 1)
+                    cmd, window = tracker.command(state, fields, history)
+                    transition = tracker.step(policy(history, cmd), window)
+                    fallen = bool(transition["term"][0])
                 episode_frame += 1
             if fallen and viewer is None:
                 raise RuntimeError(f"Tracking terminated at {episode_frame * CONTROL_DT:.2f} s")
@@ -473,21 +698,32 @@ def play(args, schedule, limit):
                 if fallen:
                     display_frame = episode_frame
                     state = unflatten_state(transition["s1"])
-                reference_pose = tracker.visible_reference(state, fields, fallen)
                 if fallen:
                     status = "Fallen: press Start to reset"
                 elif isinstance(command, HeadingCommand):
-                    display, error = command.resolve(body_yaw(state))
+                    yaw = playback.state.yaw if args.reference_only else body_yaw(state)
+                    display, error = command.resolve(yaw)
                     status = (f"vx {display[0]:+.2f}  vy {display[1]:+.2f} m/s"
                               f"   Heading error {math.degrees(error):+.0f} deg")
                 else:
                     status = f"vx {command[0]:+.2f}  vy {command[1]:+.2f} m/s   wz {command[2]:+.2f} rad/s"
                 if use_direction_basis:
                     status += f"   Forward basis {math.degrees(steer.direction_basis):+.0f} deg"
+                time_s = display_frame * CONTROL_DT
+                if args.reference_only:
+                    pose = fields.current_pose
+                    if clearance is not None:
+                        full_pose = playback.robot.model.qpos0.copy()
+                        full_pose[planner.columns] = pose
+                        pose = clearance.place_above_floor(full_pose)[planner.columns]
+                        status += f"  Floor lift {(pose[2] - fields.current_pose[2]) * 100:.1f} cm"
+                else:
+                    reference_pose = tracker.visible_reference(state, fields, fallen, window)
                 viewer.viewer.set_texts((None, None,
-                    f"LMM + S17 controller | {tracker.task.cfg.root_reference} reference\n"
-                    f"{controls}\nA: walk  Start: reset  Space: pause", status))
-                if not viewer.show_reference(state, reference_pose, display_frame * CONTROL_DT):
+                    f"{title}\n{controls}\n{walk_button}: walk  Start: reset  Space: pause", status))
+                running = (viewer.show_pose(pose, time_s) if args.reference_only
+                           else viewer.show_reference(state, reference_pose, time_s))
+                if not running:
                     break
             frame += 1
         print(f"Played {frame} frames in {time.monotonic() - start:.1f} s", flush=True)

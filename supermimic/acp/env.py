@@ -102,12 +102,12 @@ def obstacles_cfg(n_boxes: int) -> EntityCfg:
 
 def make_scene_cfg(
     num_envs: int, n_boxes: int, s17_actuators: bool = False, *,
-    self_collision=False, primitive_soles=False,
+    self_collision=False, primitive_soles=False, lejulab_physics=False,
 ) -> SceneCfg:
     robot = (
         robot_cfg(s17_actuators=s17_actuators, self_collision=self_collision,
-                  primitive_soles=primitive_soles)
-        if s17_actuators or self_collision or primitive_soles
+                  primitive_soles=primitive_soles, **({"lejulab_physics": True} if lejulab_physics else {}))
+        if s17_actuators or self_collision or primitive_soles or lejulab_physics
         else robot_cfg()
     )
     return SceneCfg(num_envs=num_envs, env_spacing=0.0, terrain=TerrainEntityCfg(terrain_type="plane"),
@@ -128,7 +128,7 @@ class TrackingSim:
                  start_phase: tuple[float, float] | None = None, sim_cfg: SimulationCfg | None = None, goal: GoalTask | None = None,
                  num_goal_envs: int = 0, goal_curriculum: GoalCurriculum | None = None, start_yaw: float = 0.4,
                  reference_reset_action: bool = False, ground_friction_range=None,
-                 box_friction_range=None, primitive_soles: bool = False,
+                 box_friction_range=None, primitive_soles: bool = False, lejulab_physics: bool = False,
                  blink_reset: BlinkResetCfg | None = None,
                  scene_cfg: SceneCfg | None = None):  # fmt: skip
         validate_surface_friction(ground_friction_range, box_friction_range)
@@ -143,7 +143,10 @@ class TrackingSim:
         self.device = dev = device
         self.substep_callback = None
         self.reference_reset_action = reference_reset_action
-        self.primitive_soles = primitive_soles
+        if lejulab_physics and (ROBOT_ID != "roban" or independent_friction or self.delay_steps):
+            raise ValueError("LejuLab LMM physics requires nominal S17 surface and explicit PD")
+        self.lejulab_physics = lejulab_physics
+        self.primitive_soles = primitive_soles or lejulab_physics
         n_boxes = motion.clip_boxes.shape[2]
         self_collision = mdp.cfg.w_self_collision > 0
         if self_collision and ROBOT_ID != "roban":
@@ -153,10 +156,13 @@ class TrackingSim:
         if scene_cfg is None:
             scene_cfg = make_scene_cfg(
                 num_envs, n_boxes, bool(self.delay_steps), self_collision=self_collision,
-                primitive_soles=primitive_soles,
+                primitive_soles=self.primitive_soles, lejulab_physics=lejulab_physics,
             )
         self.scene = Scene(scene_cfg, device=device)
-        self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg or make_sim(), model=self.scene.compile(), device=device)
+        sim_cfg = sim_cfg or make_sim()
+        if lejulab_physics:
+            sim_cfg.mujoco.tolerance = 1e-8
+        self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
         self.robot = self.scene["robot"]
         assert list(self.robot.joint_names) == JOINT_NAMES, self.robot.joint_names
@@ -202,7 +208,10 @@ class TrackingSim:
             )
             self.world_ids = torch.arange(self.N, device=dev)
         robot_geoms = self.robot.indexing.geom_ids
-        if independent_friction:
+        if lejulab_physics:
+            self.xi[:, 0] = 1.
+            self.sim.model.geom_friction[:, plane, :] = torch.tensor([1., .005, .0001], device=dev)
+        elif independent_friction:
             geom_ids = torch.cat((self._terrain_geoms, robot_geoms)).cpu().numpy()
             if len(set(m.geom_priority[geom_ids])) != 1 or m.npair:
                 raise ValueError("Independent friction requires equal geom priorities and no explicit contact pairs")
@@ -217,7 +226,7 @@ class TrackingSim:
             self.sim.model.geom_friction[:, self._terrain_geoms, 0] = 1.0 if eval_mode else FRICTION[0]
             self.xi[:, 0] = 1.0 if eval_mode else torch.empty(self.N, device=dev).uniform_(*FRICTION)
             self.sim.model.geom_friction[:, robot_geoms, 0] = self.xi[:, :1]
-        if not eval_mode:
+        if not eval_mode and not lejulab_physics:
             com = torch.stack([torch.empty(self.N, device=dev).uniform_(lo, hi) for lo, hi in COM_RANGE], -1)
             self.xi[:, 1 + NUM_J : XI_DIM] = com
             self.sim.model.body_ipos[:, torso] = self.sim.get_default_field("body_ipos")[torso] + com
@@ -375,7 +384,7 @@ class TrackingSim:
         self.reached[env_ids] = False
         self.min_dist[env_ids] = float("inf")
         self.first_close[env_ids] = -1
-        if not self.eval_mode:
+        if not self.eval_mode and not self.lejulab_physics:
             self.xi[env_ids, 1 : 1 + NUM_J] = torch.empty(n, NUM_J, device=dev).uniform_(-JOINT_OFFSET, JOINT_OFFSET)
         if self.reference_reset_action or self.delay_steps:
             self.a_prev[env_ids] = (q - self.default_q - self.xi[env_ids, 1:1 + NUM_J]) / self.alpha
@@ -433,21 +442,15 @@ class TrackingSim:
         return self._obs
 
     # ------------------------------------------------------------------ step
-    def step(self, a: torch.Tensor, *, contact_reward_delta=None) -> dict:
-        o = self._obs if self._obs is not None else self.observe()
-        self._obs = None
-        S = self.state()
-        f, v = self.f.clone(), self.v.clone()
-        xi = self.xi.clone()
-        a_prev = self.a_prev.clone()
-        ep_step = self.ep_step.clone()
-        target_offset = self.default_q + xi[:, 1 : 1 + NUM_J]
+    def advance_physics(self, a: torch.Tensor, *, generator=None):
+        """Apply one policy action through the configured actuator and simulation substeps."""
+        target_offset = self.default_q + self.xi[:, 1 : 1 + NUM_J]
         if not self.delay_steps:
             self.robot.set_joint_position_target(target_offset + self.alpha * a)
         for substep in range(DECIMATION):
             if self.delay_steps:
                 history = torch.cat((self.delay_queue, a[:, None]), dim=1)
-                lag = torch.randint(self.delay_steps + 1, (self.N,), device=self.device)
+                lag = torch.randint(self.delay_steps + 1, (self.N,), device=self.device, generator=generator)
                 delayed_action = history[self.world_ids, self.delay_steps - lag]
                 self.robot.set_joint_position_target(
                     target_offset + self.alpha * delayed_action
@@ -458,6 +461,16 @@ class TrackingSim:
             if self.substep_callback is not None:
                 self.substep_callback(self, substep)
             self.scene.update(PHYSICS_DT)
+
+    def step(self, a: torch.Tensor, *, contact_reward_delta=None) -> dict:
+        o = self._obs if self._obs is not None else self.observe()
+        self._obs = None
+        S = self.state()
+        f, v = self.f.clone(), self.v.clone()
+        xi = self.xi.clone()
+        a_prev = self.a_prev.clone()
+        ep_step = self.ep_step.clone()
+        self.advance_physics(a)
         raw_S1 = self.state()
         S1, valid, invalid_reason = self.state_guard(S, raw_S1)
         invalid_ids = (~valid).nonzero(as_tuple=False).squeeze(-1)

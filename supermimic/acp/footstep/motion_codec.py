@@ -99,21 +99,23 @@ def pose_data(robot, db, device):
     following = np.minimum(current+1, n-1)
     prior = np.where(db.clip[prior] == db.clip, prior, current)
     following = np.where(db.clip[following] == db.clip, following, current)
-    velocity = np.zeros((n, robot.model.nv))
-    for i in range(n):
-        elapsed = max(1, following[i]-prior[i])/db.fps
-        mujoco.mj_differentiatePos(robot.model, velocity[i], elapsed, pose[prior[i]], pose[following[i]])
-    root_dof = int(robot.model.jnt_dofadr[robot.free])
-    joint_dofs = [robot.model.jnt_dofadr[robot.model.joint(name).id] for name in robot.joints]
+    velocity = db.measured_qvel
+    if velocity is None:
+        velocity = np.zeros((n, robot.model.nv))
+        for i in range(n):
+            elapsed = max(1, following[i]-prior[i])/db.fps
+            mujoco.mj_differentiatePos(robot.model, velocity[i], elapsed, pose[prior[i]], pose[following[i]])
+        root_dof = int(robot.model.jnt_dofadr[robot.free])
+        joint_dofs = [robot.model.jnt_dofadr[robot.model.joint(name).id] for name in robot.joints]
+        velocity = velocity[:, [*range(root_dof, root_dof+6), *joint_dofs]]
     to_device = lambda a: torch.as_tensor(a, dtype=torch.float32, device=device)
     rotation = quat_to_mat(to_device(root[:, 3:7]))
     tilt = mat_to_quat(yaw_mat(rotation).transpose(-1, -2) @ rotation)
     physical = torch.cat((to_device(root[:, 2:3]), tilt,
-                          to_device(local(velocity[:, root_dof:root_dof+3], yaw)),
-                          to_device(velocity[:, root_dof+3:root_dof+6]),
-                          to_device(pose[:, robot.joint_qpos]), to_device(velocity[:, joint_dofs])), -1)
+                          to_device(local(velocity[:, :3], yaw)),
+                          to_device(velocity[:, 3:6]),
+                          to_device(pose[:, robot.joint_qpos]), to_device(velocity[:, 6:])), -1)
     features = to_device(db.features*db.scale)
-    # LAFAN1 has no solver contact forces. These are kinematic support labels.
     contact = to_device(db.stance >= .5)
     feet = to_device(db.features[:, :6].reshape(n, 2, 3)).clone()
     feet[..., 2] += physical[:, :1]
@@ -191,21 +193,46 @@ def evaluate(reconstruction, codec, ids, batch_size):
 def upstream_holdout(db):
     clips = np.unique(db.clip[db.candidates])
     # The original clip and its mirror share a split.
-    names = [db.names[i].removesuffix(" mirrored") for i in clips]
+    if db.source_groups is not None:
+        names = [db.source_groups[i] for i in clips]
+    else:
+        names = [db.names[i].removesuffix(" mirrored") for i in clips]
     groups, group_ids = np.unique(names, return_inverse=True)
     if len(groups) < 2:
         raise ValueError("Need at least two independent clips in the mapped library")
     counts = np.bincount(db.clip[db.candidates], minlength=len(db.names))
     sizes = np.bincount(group_ids, weights=counts[clips])
     high_step = np.unique(group_ids[db.high_step_clips[clips]])
-    if db.preserve_ground and len(high_step) > 1:
+    if db.source_groups is not None:
+        idle = np.unique(group_ids[np.isin(clips, db.clip[db.candidates[db.idle[db.candidates]]])])
+        eligible = np.setdiff1d(np.arange(len(groups)), np.union1d(idle, high_step))
+        if not len(eligible):
+            raise ValueError("Hold out a separate locomotion source while keeping standing and high-step running")
+        walk = np.unique(group_ids[[db.source_categories[i] == "walk" for i in clips]])
+        if len(walk) == 1:
+            without_walk = np.setdiff1d(eligible, walk)
+            if len(without_walk):
+                eligible = without_walk
+        chosen = eligible[np.argmin(sizes[eligible])]
+    elif db.preserve_ground and len(high_step) > 1:
         # Keep the longer high-step segment for training and hold out the shorter one.
         chosen = high_step[np.argmin(sizes[high_step])]
     else:
         small = np.flatnonzero(sizes <= .25*sizes.sum())
         choices = small if len(small) else np.arange(len(groups))
         chosen = choices[np.argmax(sizes[choices])]
-    return clips[group_ids == chosen]
+    held = set(clips[group_ids == chosen])
+    backward = getattr(db, "backward_sources", {})
+    available = sorted({source for clip, source in backward.items() if clip in clips})
+    if len(available) > 1:
+        # Hold out a full take, including all its extracted ranges and mirrors.
+        dedicated = [s for s in available if not any(
+            i not in backward and (name == s or name.startswith((s+"_", s+" mirrored")))
+            for i, name in enumerate(db.names))]
+        source = (dedicated or available)[0]
+        held.update(i for i, name in enumerate(db.names)
+                    if name == source or name.startswith((source+"_", source+" mirrored")))
+    return np.array(sorted(held))
 
 
 def main():
@@ -253,7 +280,9 @@ def main():
     train = torch.as_tensor(db.candidates[keep], device=args.device)
     sampling = None
     if db.preserve_ground:
-        sampling = torch.as_tensor(clip_sampling_weights(db.clip[db.candidates[keep]]),
+        clip_ids = db.clip[db.candidates[keep]]
+        groups = np.asarray(db.source_groups)[clip_ids] if db.source_groups is not None else clip_ids
+        sampling = torch.as_tensor(clip_sampling_weights(groups),
                                    dtype=torch.float32, device=args.device)
     validation = db.candidates[~keep]
     validation = torch.as_tensor(rng.choice(validation, size=min(args.eval_frames, len(validation)), replace=False),
@@ -289,6 +318,7 @@ def main():
                 torch.save(dict(format=FORMAT, codec=codec.state_dict(), fps=db.fps,
                                 database=db.projection_signature(), clips=db.names, joints=robot.joints,
                                 validation_clips=[db.names[i] for i in holdout],
+                                source_groups=db.source_groups,
                                 balance_clips=db.preserve_ground, metrics=scores),
                            args.out/"model.tmp")
                 (args.out/"model.tmp").replace(args.out/"model.pt")

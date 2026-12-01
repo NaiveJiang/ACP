@@ -43,6 +43,7 @@ class RewardCfg:
     w_action_rate: float = -0.1
     w_joint_limit: float = -2.0
     w_knee_tracking: float = 0.0
+    w_swing_clearance: float = 0.0
     w_self_collision: float = 0.0
     local_reference_root: bool = False
     body_reference: bool = False
@@ -98,6 +99,11 @@ class MDP:
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
         self.soft_lo, self.soft_hi = mid - half * cfg.soft_limit_factor, mid + half * cfg.soft_limit_factor
         dev = default_q.device
+        self.swing_clearance = None
+        if cfg.w_swing_clearance:
+            from .footstep.sole_clearance import SwingClearanceCost
+
+            self.swing_clearance = SwingClearanceCost(kin)
         self.knee_ids = None
         if cfg.w_knee_tracking:
             names = ("leg_l4_joint", "leg_r4_joint")
@@ -190,6 +196,8 @@ class MDP:
             ).sum(-1)
             r_track = r_track - c.w_knee_tracking * knee_cost
         reward = r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim
+        if self.swing_clearance is not None:
+            reward = reward - c.w_swing_clearance * self.swing_clearance(bp, bR, m.body_p[f], m.body_R[f])
         if overlap is not None:
             depth = (overlap - penalty.tolerance).clamp_min(0)
             reward = reward - c.w_self_collision * (depth / penalty.normalization).square()
