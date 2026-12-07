@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -29,7 +30,9 @@ reference_source.add_argument("--forecast", type=Path, help="LMM forecast.npz, w
 parser.add_argument("--clip", help="One clip, such as walk/walk for --motion-dir or walk for --upstream-roban")
 parser.add_argument("--start-seconds", type=float, default=0., help="Start inside the selected upstream clip")
 parser.add_argument("--viewer", action="store_true", help="Play a clip or the entire upstream library in a live MuJoCo window")
+parser.add_argument("--playback-only", action="store_true", help="Run a single reference clip without scoring")
 parser.add_argument("--ema", action="store_true", help="Evaluate the saved EMA policy")
+parser.add_argument("--require-lejulab-physics", action="store_true")
 parser.add_argument("--ground-friction", type=float, default=None)
 parser.add_argument("--box-friction", type=float, default=None)
 parser.add_argument("--goal_s", type=float, default=1.0)
@@ -43,6 +46,11 @@ parser.add_argument("--train_noise", nargs="*", default=None, choices=["obs", "c
                          " actions (0.1)")
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
+if args.playback_only and (
+    not args.viewer or not args.clip or args.upstream_roban or args.forecast
+    or args.planner or args.train_noise is not None or args.record or args.out
+):
+    parser.error("--playback-only requires --viewer --clip with a reference checkpoint")
 if args.viewer and not (args.clip or args.upstream_roban or args.forecast):
     parser.error("--viewer requires --clip, --upstream-roban, or --forecast")
 if args.forecast and args.clip:
@@ -76,6 +84,8 @@ torch.manual_seed(args.seed)
 dev = "cuda:0"
 ck = load_checkpoint(args.ckpt, map_location=dev)
 a_ = ck["args"]
+if args.require_lejulab_physics and not a_.get("lejulab_physics", False):
+    parser.error("Select a checkpoint trained with --lejulab_physics")
 ia = ck.get("init_args", a_)
 motion_dir = args.motion_dir or ia.get("motion_dir") or MOTION_DIR
 kin = RobotKinematics(dev)
@@ -325,6 +335,51 @@ def evaluate(viewer=None, clips=None, record_path=None) -> dict | None:
                          "placement_within_0.1": rnd((pl[b] <= 0.1).float().mean()) if len(pl[b]) else None,
                          "onsets": len(pl[b])} for b, n in enumerate(CONTACT_BODIES)} if not reference_task else {},  # fmt: skip
     }
+
+
+@torch.inference_mode()
+def play_reference(viewer):
+    """Execute one full-body clip using the same policy inputs and physics as evaluation."""
+    env.reset(torch.zeros(1, dtype=torch.long, device=dev), motion.clip_start[:1])
+    state = env.state()
+    history = None
+    began = time.monotonic()
+    completed = 0
+    # One terminal frame bounds the command window. The control loop never runs past it.
+    for index in range(motion.num_frames - 1):
+        if not viewer.show(state, env.f, time_s=index * CONTROL_DT):
+            return False
+        obs = mdp.obs(state, env.a_prev, env.xi)[:, None]
+        history = obs.repeat(1, pi.hist, 1) if history is None else torch.cat((history[:, 1:], obs), 1)
+        action = pi.project_action(pi(history, ctc.command(state, env.f, env.v)))
+        env.advance_physics(action)
+        next_state, valid, _ = env.state_guard(state, env.state())
+        env.f += 1
+        env.a_prev.copy_(action)
+        completed = index + 1
+        if bool((~valid | mdp.termination(next_state, env.f))[0]):
+            print(f"Tracking terminated at {completed * CONTROL_DT:.2f} s.", flush=True)
+            state = next_state
+            break
+        state = next_state
+    if not viewer.show(state, env.f, time_s=completed * CONTROL_DT):
+        return False
+    elapsed = time.monotonic() - began
+    print(f"Played {completed} steps, {completed * CONTROL_DT:.2f} s simulated in {elapsed:.2f} s.", flush=True)
+    return True
+
+
+if args.playback_only:
+    from supermimic.acp.reference_viewer import ReferenceViewer
+
+    variant = motion.first_variants(motion.clip_id[motion.clip_start])
+    boxes = motion.boxes(motion.clip_start, variant)[0].cpu().numpy()
+    with ReferenceViewer(motion, boxes, primitive_soles=env.primitive_soles) as viewer:
+        print(f"Playing {motion.names[0]} with the full-body tracker.", flush=True)
+        if play_reference(viewer):
+            print("Playback finished. Close the viewer to finish.", flush=True)
+            viewer.wait_until_closed()
+    raise SystemExit(0)
 
 
 if args.viewer:

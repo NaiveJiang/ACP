@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SEED 动作检索</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f4ef;color:#1d302e;font:15px "DM Sans","Noto Sans CJK SC",sans-serif}main{max-width:1280px;margin:auto;padding:32px clamp(16px,4vw,56px)}h1{font-size:clamp(26px,4vw,40px);letter-spacing:-1.6px;margin:0 0 22px}form,article,aside{background:#fff;border:1px solid #cdd7cf;border-radius:14px}form{padding:15px 18px;margin-bottom:20px}label{font-weight:650}textarea{display:block;resize:vertical;margin:8px 0 12px;border:1px solid #b4c6bb;border-radius:6px;padding:10px;width:100%;font:inherit;color:inherit;min-height:54px}button,select{font:inherit;border-radius:6px;padding:8px 14px;cursor:pointer}button{background:#155b49;color:white;border:0}button:disabled{opacity:.55}select{border:1px solid #b4c6bb;background:white}small{color:#51665d}.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.row small{margin-right:auto}.grid{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(260px,1fr);gap:16px;align-items:start}article,aside{overflow:hidden}h2{font-size:17px;margin:0;padding:14px 16px}video{width:100%;display:block;background:#19332f;aspect-ratio:8/5}#caption{padding:12px 16px;margin:0}#status{display:block;color:#155b49;margin-top:8px}#status:empty{display:none}#parts{padding:0 10px 12px}.part{width:100%;display:grid;grid-template-columns:55px 1fr;gap:2px 8px;text-align:left;background:transparent;border-radius:4px;color:inherit;border-top:1px solid #e4eae5;font-size:14px}.part.active{background:#e3f2e9}.part small{grid-column:2;overflow-wrap:anywhere;font:12px monospace}.part time{font:13px monospace;padding-top:2px}.part:focus-visible,button:focus-visible{outline:2px solid #e29836}@media(max-width:800px){.grid{grid-template-columns:1fr}main{padding-top:20px}}
+
+nav{display:flex;gap:4px;margin-bottom:18px}nav button{color:#244a40;background:#dde6df}nav button[aria-pressed=true]{background:#155b49;color:white}
+[hidden]{display:none!important}canvas{display:block;width:100%;background:#edf2f6}.chat{padding:14px;max-height:360px;overflow-y:auto}.chat p{margin:0 0 9px;padding:10px;background:#eef4ef;border-radius:6px;overflow-wrap:anywhere}.chat strong{display:block;font-size:12px;color:#4b665c}#chatForm{margin:12px}#liveState{margin:12px 16px;min-height:20px}
+</style>
+<main>
+<h1>SEED 动作检索</h1>
+<nav aria-label="选择模式"><button id="batchTab" aria-pressed="true">整段生成</button><button id="liveTab" aria-pressed="false">实时聊天</button></nav>
+<section id="batchPanel">
+<form id="form">
+<label for="text">中文动作指令</label>
+<textarea id="text" required rows="2">向前走2秒，然后向左转90度，再向前跑5秒，最后停下</textarea>
+<div class="row"><small>支持前走、后退、前跑、左右转、折返和停下。试试「慢慢后退两秒，然后以0.8米每秒后退两秒」。</small>
+<label for="scope">衔接检索</label><select id="scope"><option value="full">全库匹配</option><option value="quick">快速预览</option></select>
+<button id="submit">生成并播放</button></div>
+<output aria-live="polite" id="status"></output></form>
+<div class="grid"><article><h2>动作回放</h2><video id="player" controls muted playsinline preload="metadata"></video><p id="caption"></p></article>
+<aside><h2>片段时间线</h2><div id="parts"></div></aside></div>
+</section>
+<section id="livePanel" hidden><div class="grid"><article><h2>实时动作</h2><canvas id="scene" width="800" height="500"></canvas><p id="liveState" role="status"></p></article>
+<aside><h2>指令对话</h2><div id="chatLog" class="chat" aria-live="polite"></div>
+<form id="chatForm"><label for="chatText">下一条动作指令</label><textarea rows="2" id="chatText" required placeholder="向左转90度，然后再往前跑"></textarea>
+<div class="row"><small>移动未指定时长会持续，发送「停下」可收步。</small><button id="sendChat" disabled>发送</button></div></form></aside></div></section>
+</main>
+<script>
+const byId=id=>document.getElementById(id);
+const player=byId('player'), statusLine=byId('status'), submit=byId('submit');
+const labels={initial_idle:'初始站立',idle:'站定',sidestep_left:'向左侧移',sidestep_right:'向右侧移',walk_forward:'向前走',walk_backward:'后退',run_forward:'向前跑',turn_left:'左转',turn_right:'右转',bridge:'衔接',reversal:'折返'};
+let entries=[],generation=0;
+async function api(path,opts){const response=await fetch(path,opts);const data=await response.json();if(!response.ok)throw Error(data.error||'找不到回放');return data}
+function show(id,manifest,play){
+ player.src='/video/'+id; byId('caption').textContent=manifest.instruction;
+ byId('parts').replaceChildren();let start=0;
+ entries=manifest.parts.map(part=>{
+  const t=start;start+=part.frames/manifest.fps;const btn=document.createElement('button');
+  btn.className='part';const time=document.createElement('time');time.textContent=t.toFixed(1)+' s';
+  const name=document.createElement('strong');name.textContent=labels[part.action]||part.action;
+  const source=document.createElement('small');source.textContent=part.clip+' · '+(part.start/manifest.fps).toFixed(2)+'–'+((part.start+part.frames)/manifest.fps).toFixed(2)+' s'+(part.measured_speed_mps!=null?' · 片段均速 '+part.measured_speed_mps+' m/s':'');
+  btn.append(time,name,source);btn.onclick=()=>{player.currentTime=t;player.play().catch(()=>{})};
+  byId('parts').append(btn);return {t,end:start,btn};
+ });
+ mark(); if(play)player.play().catch(()=>{statusLine.textContent='回放已就绪，点击视频播放。'});
+}
+function mark(){for(const e of entries)e.btn.classList.toggle('active',player.currentTime>=e.t&&player.currentTime<e.end)}
+player.addEventListener('timeupdate',mark);
+api('/api/jobs/example').then(r=>{if(!generation)show('example',r.manifest,false)}).catch(()=>{});
+byId('form').onsubmit=async event=>{
+ event.preventDefault();generation++;submit.disabled=true;statusLine.textContent='正在提交指令…';
+ try{
+ const {id}=await api('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:byId('text').value,full:byId('scope').value==='full'})});
+ for(;;){const r=await api('/api/jobs/'+id);statusLine.textContent=r.message;if(r.status==='done'){show(id,r.manifest,true);break}if(r.status==='error')break;await new Promise(resolve=>setTimeout(resolve,1000))}
+ }catch(error){statusLine.textContent=error.message}finally{submit.disabled=false}
+};
+</script><script type="module" src="/live.js"></script></html>

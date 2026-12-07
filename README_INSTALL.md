@@ -6,7 +6,7 @@
 
 最新双腿自碰撞训练 v6 见 [README_LEG_COLLISION.md](README_LEG_COLLISION.md)，使用同一环境，不需要新增依赖。
 
-本入口服务于当前 RoBan 接触控制器、离线规划器和 Blink 加速训练，支持 Linux x86_64（Ubuntu/Debian 可自动安装系统库）。不需要先安装 Python、Conda 或本地 CUDA Toolkit；GPU 机器需要先有可用的 NVIDIA 驱动，容器内还需要暴露 GPU。
+本入口覆盖 RoBan BlinkMimic 跟踪器、AMP rollout、接触控制器、MM/LMM 播放和 ONNX 导出，支持 Linux x86_64。Ubuntu/Debian 可自动安装系统库。GPU 机器需要可用的 NVIDIA 驱动，容器内还需要暴露 GPU。脚本会准备 Python 3.11 和独立虚拟环境。
 
 ## 新设备安装
 
@@ -16,7 +16,7 @@
 bash install_env.sh --system-deps
 ```
 
-`--system-deps` 使用 apt 安装编译器、Git、curl、EGL/OpenGL 等系统库，普通用户可能需要输入 sudo 密码。已装好这些系统库的机器只需：
+`--system-deps` 使用 apt 安装编译器、CMake、Git、curl、GLFW 开发库和 EGL/OpenGL 运行库，普通用户可能需要输入 sudo 密码。已装好这些系统库的机器可以运行：
 
 ```bash
 bash install_env.sh
@@ -28,7 +28,9 @@ bash install_env.sh
 
 PyTorch 后端通过 uv 的 `--torch-backend cu128` 单独选择官方 wheel，普通依赖来自 PyPI；不会拿普通镜像中的 CPU PyTorch 替代 CUDA 构建。首次安装会下载较大的 GPU 包，可重复运行，已下载的包复用缓存。
 
-安装结束会检查依赖一致性、关键版本和项目导入、CUDA BF16 前后向、CUDA Graph、Warp GPU 和无窗口 EGL 渲染，并保存 `.venv_footstep/install-report.json`。若机器人资产在场，也会编译验证模型。不会启动训练。
+手柄播放会复用系统或 LejuLab 的 SDL3。两者都缺失时，脚本下载固定版本的 SDL3 源码，核对校验值后编译，并把运行库放入当前虚拟环境。
+
+安装结束会检查依赖一致性、AMP rollout 和 ONNX 导出模块、SDL3、CUDA BF16 前后向、CUDA Graph、Warp GPU 及无窗口 EGL 渲染，并保存 `.venv_footstep/install-report.json`。若机器人资产在场，也会编译验证模型。训练和采集由各自的命令启动。
 
 ## 其他选项
 
@@ -58,6 +60,15 @@ Git 忽略了 `data/`、`logs/` 和录制数据。依赖安装不会下载它们
 - 三组采集目录：`full_stop_001`、`forward_continuous_001`、`backward_continuous_001`，需要保留原始记录及 `future_contact_v2` 标签。
 - 需要播放或续训时，复制对应的 checkpoint。
 
+如果已经有 `kuavo_amp_mjlab` 的 S17 资产，可以通过环境变量指定；安装检查、跟踪器训练和 AMP rollout 共用此路径。
+
+```bash
+export ACP_ROBAN_DESCRIPTION="$HOME/kuavo_amp_mjlab/src/mjlab/asset_zoo/robots/biped_s17_ver"
+bash install_env.sh --check-only
+```
+
+复现当前 AMP 跟踪器实验时，另需源运动 NPZ 或准备好的 `data/roban_fast_amp_reference_002/`。这一目录可以用 `python -m tools.amp_tracking_rollout prepare <源数据目录> <参考目录>` 生成，运行前设置 `ACP_ROBOT=roban` 并使用本脚本安装的 Python。
+
 没有机器人资产时，检查脚本会明确提示，但依赖安装本身可以完成。恢复资产后重新执行 `--check-only`。训练时用 `--data` 指定新机器上的真实路径，不要照抄 `/home/waao/`。
 
 `.venv` 等目录不能直接复制到其他设备，里面的 Python 路径和二进制依赖可能不匹配；应使用本脚本重建。旧 ACP 启动入口如使用 `ACP_PYTHON`，可显式设置为 `"$PWD/.venv_footstep/bin/python"`；接触任务入口默认已使用 `.venv_footstep`。
@@ -66,7 +77,7 @@ Git 忽略了 `data/`、`logs/` 和录制数据。依赖安装不会下载它们
 
 安装机制参考 [uv 安装文档](https://docs.astral.sh/uv/getting-started/installation/) 和 [uv PyTorch 后端文档](https://docs.astral.sh/uv/guides/integration/pytorch/)。
 
-## 本次验证
+## 早期验证记录
 
 已在 `/tmp/acp-contact-install-validation` 新建独立 Python 3.11 环境，完成依赖解析/安装、`uv pip check`、CUDA BF16 前后向与图重放、Warp、机器人编译和 EGL 渲染检查；安装报告保存在该环境的 `install-report.json`。另在 PATH 中排除已有 uv，验证了项目本地 uv 的自动下载和重复安装流程，原 `.venv_footstep` 未调整。
 

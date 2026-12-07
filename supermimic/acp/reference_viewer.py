@@ -7,6 +7,7 @@ import glfw
 import mujoco
 import mujoco.viewer
 import numpy as np
+import torch
 
 from ..rotations import mat_to_quat
 from .motion import CONTROL_DT
@@ -43,12 +44,19 @@ class ReferenceViewer:
         for thread in self.render_threads:
             thread.join(timeout=5.)
 
-    def show(self, state, frame, *, follow_reference=False):
-        p, r, _, _, j, _ = self.motion.ref_state(frame)
-        ref = np.concatenate((p[0].cpu().numpy(), mat_to_quat(r)[0].cpu().numpy(), j[0].cpu().numpy()))
-        clip = self.motion.clip_id[frame]
-        time_s = int((frame-self.motion.clip_start[clip])[0]) * CONTROL_DT
-        return self.show_reference(state, ref, time_s, follow_reference=follow_reference)
+    def show(self, state, frame, *, follow_reference=False, time_s=None):
+        def coordinates(sample):
+            p, rotation, _, _, joints, _ = sample
+            return torch.cat((p[0], mat_to_quat(rotation)[0], joints[0]))
+
+        physical = coordinates(state)
+        reference = coordinates(self.motion.ref_state(frame))
+        pose = torch.cat((physical, reference)).cpu().numpy()
+        if time_s is None:
+            clip = self.motion.clip_id[frame]
+            time_s = int((frame-self.motion.clip_start[clip])[0]) * CONTROL_DT
+        target = pose[len(physical):] if follow_reference else pose
+        return self.show_pose(pose, time_s, camera_target=target)
 
     def show_reference(self, state, reference, time_s, *, follow_reference=False):
         position, rotation, _, _, joints, _ = state

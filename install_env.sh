@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the current RoBan contact/planner/Blink environment, not Isaac Lab.
+# Install the RoBan BlinkMimic, rollout, Motion Matching and ONNX environment.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_DIR="$ROOT/.venv_footstep"
@@ -42,6 +42,7 @@ ENV_PYTHON="$ENV_DIR/bin/python"
 export PYTHONNOUSERSITE=1
 export MUJOCO_GL="${MUJOCO_GL:-egl}"
 export ACP_ROBOT=roban
+cd "$ROOT"
 
 if ((CHECK_ONLY)); then
   [[ -f "$ENV_DIR/pyvenv.cfg" && -x "$ENV_PYTHON" ]] || die "找不到虚拟环境 $ENV_DIR"
@@ -57,8 +58,8 @@ if ((SYSTEM_DEPS)); then
     APT_PREFIX=(sudo)
   fi
   "${APT_PREFIX[@]}" apt-get update
-  "${APT_PREFIX[@]}" apt-get install -y curl ca-certificates git build-essential \
-    libegl1 libgl1 libglfw3 libglib2.0-0 libgomp1
+  "${APT_PREFIX[@]}" apt-get install -y curl ca-certificates git build-essential cmake \
+    libegl1 libgl1 libglfw3-dev libglib2.0-0 libgomp1 tk
 fi
 if [[ "$DEVICE" == cuda ]]; then
   command -v nvidia-smi >/dev/null 2>&1 || die "找不到 NVIDIA 驱动；请先安装可用驱动，或用 --cpu 配置 CPU 环境。"
@@ -101,6 +102,26 @@ echo "安装固定依赖，PyTorch 后端：$BACKEND（首次下载可能需要�
   --requirement "$ROOT/requirements-install.txt" \
   --constraint "$ROOT/requirements-footstep-tracker.lock"
 "$UV" pip check --python "$ENV_PYTHON"
+if ! "$ENV_PYTHON" -c 'import ctypes; from supermimic.acp.footstep.gamepad import find_sdl_library; lib = find_sdl_library(); assert lib; ctypes.CDLL(lib).SDL_GetGamepads' >/dev/null 2>&1; then
+  command -v cmake >/dev/null && command -v curl >/dev/null ||
+    die "安装 SDL3 手柄库需要 cmake 和 curl，可使用 --system-deps。"
+  (
+    work="$(mktemp -d)"
+    trap 'rm -rf -- "$work"' EXIT
+    curl --fail --location --retry 3 \
+      https://codeload.github.com/libsdl-org/SDL/tar.gz/refs/tags/release-3.2.10 \
+      --output "$work/sdl.tar.gz"
+    printf '%s  %s\n' 8a6ddc3e70de897f7921da275ac71e375de89dad802aa2932649d1fea9068478 "$work/sdl.tar.gz" |
+      sha256sum --check --status
+    tar -xzf "$work/sdl.tar.gz" -C "$work"
+    cmake -S "$work/SDL-release-3.2.10" -B "$work/build" \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$ENV_DIR" -DCMAKE_INSTALL_LIBDIR=lib \
+      -DSDL_STATIC=OFF -DSDL_AUDIO=OFF -DSDL_VIDEO=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
+      -DSDL_TEST_LIBRARY=OFF
+    cmake --build "$work/build" --parallel "${INSTALL_BUILD_JOBS:-4}"
+    cmake --install "$work/build"
+  )
+fi
 "$ENV_PYTHON" "$ROOT/tools/check_footstep_env.py" --device "$DEVICE" \
   --report "$ENV_DIR/install-report.json"
 echo "环境安装完成：$ENV_PYTHON"

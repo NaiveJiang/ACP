@@ -83,7 +83,7 @@ parser.add_argument("--pi_ema", type=float, default=.995)
 parser.add_argument("--task", choices=("contact", "reference"), default="contact")
 parser.add_argument("--reference_offsets", type=int, nargs="+", default=[1, 5, 10, 20, 30, 50])
 parser.add_argument("--reference_action_skip", action=argparse.BooleanOptionalAction, default=True)
-parser.add_argument("--reference_root", choices=("world", "local", "body-heading"), default="world",
+parser.add_argument("--reference_root", choices=("world", "local", "body-heading", "world-links"), default="world",
                     help="Body-heading tracks root orientation and root-relative body poses on flat ground")
 parser.add_argument("--knee_tracking_weight", type=float, default=0.0,
                     help="Additional smooth joint-angle tracking cost for both RoBan knees")

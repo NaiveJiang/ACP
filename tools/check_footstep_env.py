@@ -1,4 +1,4 @@
-"""Validate current contact training dependencies without starting training."""
+"""Validate the RoBan training, rollout and playback environment."""
 import argparse
 import ctypes
 import importlib
@@ -22,24 +22,32 @@ def main():
     sys.path.insert(0, str(root))
     expected = {'torch': '2.9.0', 'torchvision': '0.24.0', 'numpy': '2.3.4',
                 'mujoco': '3.11.0', 'mujoco-warp': '3.11.0',
-                'warp-lang': '1.14.0', 'mjlab': '1.6.0'}
+                'warp-lang': '1.14.0', 'mjlab': '1.6.0', 'onnx': '1.23.2',
+                'onnxruntime': '1.20.1'}
     versions = {name: version(name) for name in expected}
     for name, want in expected.items():
         if versions[name].split('+')[0] != want:
             raise RuntimeError(f'{name}: found {versions[name]}, expected {want}')
     for name in ('torchvision', 'numpy', 'scipy', 'mujoco', 'mjlab', 'warp',
-                 'matplotlib', 'PIL', 'imageio', 'imageio_ffmpeg', 'yaml',
+                 'matplotlib', 'PIL', 'imageio', 'imageio_ffmpeg', 'yaml', 'onnx', 'onnxruntime',
                  'supermimic.acp.env', 'supermimic.acp.footstep.fast.train',
-                 'supermimic.acp.footstep.stable_contact'):
+                 'supermimic.acp.footstep.stable_contact', 'supermimic.acp.collect_mimic',
+                 'tools.amp_tracking_rollout', 'tools.export_lmm_omni'):
         importlib.import_module(name)
     import torch
     import mujoco
     import warp as wp
-    for lib in ('libEGL.so.1', 'libGL.so.1'):
+    from supermimic.acp.footstep.gamepad import find_sdl_library
+    from supermimic.acp.roban import MJCF_PATH
+    for lib in ('libEGL.so.1', 'libGL.so.1', 'libglfw.so.3'):
         try:
             ctypes.CDLL(lib)
         except OSError as exc:
             raise RuntimeError(f'Missing {lib}; run bash install_env.sh --system-deps') from exc
+    sdl = find_sdl_library()
+    if not sdl:
+        raise RuntimeError('SDL3 not found; run bash install_env.sh --system-deps')
+    ctypes.CDLL(sdl).SDL_GetGamepads
     gpu = None
     if args.device == 'cuda':
         if torch.version.cuda != '12.8' or not torch.cuda.is_available():
@@ -63,13 +71,13 @@ def main():
         torch.cuda.synchronize()
         if not torch.isfinite(x.grad).all() or not (output == 2).all():
             raise RuntimeError('CUDA backward/graph validation failed')
-    asset = root/'data/roban_description/xml/biped_s17_verified_handball_fixedhead.xml'
+    asset = Path(MJCF_PATH)
     assets_ok = asset.is_file()
     if assets_ok:
         from supermimic.acp.robot import get_spec
         get_spec().compile()
     else:
-        print('机器人资产尚未复制：请另外恢复 data/roban_description/；依赖安装不包含训练数据。')
+        print(f'机器人资产待配置：{asset}。可恢复 data/roban_description/ 或设置 ACP_ROBAN_DESCRIPTION。')
     # A minimal EGL render catches headless graphics failures even without assets.
     model = mujoco.MjModel.from_xml_string('<mujoco><worldbody><geom type="sphere" size=".1"/></worldbody></mujoco>')
     data = mujoco.MjData(model)
@@ -79,7 +87,7 @@ def main():
         if renderer.render().shape != (32, 32, 3):
             raise RuntimeError('Headless render failed')
     report = dict(python=sys.version.split()[0], executable=sys.executable, versions=versions,
-                  device=args.device, gpu=gpu, robot_assets=assets_ok, headless_render=True)
+                  device=args.device, gpu=gpu, robot_assets=assets_ok, headless_render=True, sdl3=sdl)
     if args.report:
         args.report.write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps(report, indent=2))

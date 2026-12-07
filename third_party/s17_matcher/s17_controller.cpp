@@ -1147,6 +1147,35 @@ extern "C" void s17_reference_forecast(void* handle, float vx, float vy, float w
     }
 }
 
+// Tagged sequence experiment: match endpoints with the same normalized pose
+// features as native search, then commit a contiguous, inertialized source span.
+extern "C" int s17_pose_features(void* handle, int rows, int cols, float* out)
+{
+    auto& db = static_cast<SearchSession*>(handle)->motion.matching;
+    if (rows != db.nframes() || cols != db.nfeatures()-12) return 0;
+    for (int i=0; i<rows; ++i)
+        for (int j=0; j<cols; ++j) *out++ = db.features(i,j);
+    return 1;
+}
+
+extern "C" int s17_play_span(void* handle, int start, int ticks, double* out, int preview)
+{
+    auto& s = *static_cast<SearchSession*>(handle);
+    std::unique_ptr<s17::Controller> copy;
+    if (preview) copy = std::make_unique<s17::Controller>(*s.controller);
+    auto& c = preview ? *copy : *s.controller;
+    auto& db = s.motion.matching;
+    if (start < 0 || start >= db.nframes() || ticks < 1 ||
+        database_trajectory_index_clamp(db,start,ticks) != start+ticks) return 0;
+    if (start != c.frame) c.transition_to(start);
+    c.turnaround_end = start+ticks;
+    for (int i=0; i<ticks; ++i) {
+        c.step(vec3(), c.rotation);
+        c.write_pose(s.model.get(),out+i*s17::pose_size);
+    }
+    return 1;
+}
+
 extern "C" int s17_turnaround_active(void* handle)
 {
     return static_cast<SearchSession*>(handle)->controller->turnaround_end >= 0;

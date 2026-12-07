@@ -14,5 +14,6 @@ imageio==2.38.1
 imageio-ffmpeg==0.8.1
 pyyaml==6.0.3
 
-# CPU verification of combined deployment graphs.
+# Export and verify combined deployment graphs on CPU.
+onnx==1.23.2
 onnxruntime==1.20.1

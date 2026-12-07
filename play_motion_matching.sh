@@ -7,7 +7,7 @@ export PYTHONNOUSERSITE=1
 PYTHON="${FOOTSTEP_PYTHON:-$ROOT/.venv_footstep/bin/python}"
 
 mode="${1:-}"
-if [[ "$mode" == --s17-reference || "$mode" == --s17-search || "$mode" == --s17-plan || "$mode" == --s17-lmm-diagonal-data || "$mode" == --s17-projector-teacher || "$mode" == --train-online-lmm || "$mode" == --audit-lmm-gait || "$mode" == --mm-tracker || "$mode" == --joint-rollout-mm ]]; then
+if [[ "$mode" == --tagged-demo || "$mode" == --s17-reference || "$mode" == --s17-search || "$mode" == --s17-plan || "$mode" == --s17-lmm-diagonal-data || "$mode" == --s17-projector-teacher || "$mode" == --train-online-lmm || "$mode" == --audit-lmm-gait || "$mode" == --mm-tracker || "$mode" == --joint-rollout-mm ]]; then
     shift
     # The Python bridge and prepared catalogues need the matching S17 C++ API.
     if [[ "$mode" != --s17-reference || ${1:-} == --upstream-roban ]]; then
@@ -74,7 +74,9 @@ PY
             "$SOURCE/s17_controller.cpp" "${mujoco_libraries[0]}" -Wl,-rpath,"$mujoco_dir" -lglfw \
             -o "$build_dir/s17_search.so"
         module="supermimic.acp.footstep.motion_matching"
-        if [[ "$mode" == --s17-projector-teacher ]]; then
+        if [[ "$mode" == --tagged-demo ]]; then
+            module="tools.play_tagged_mm"
+        elif [[ "$mode" == --s17-projector-teacher ]]; then
             module="tools.collect_s17_projector_teacher"
         elif [[ "$mode" == --joint-rollout-mm ]]; then
             module="supermimic.acp.footstep.train_joint_lmm"

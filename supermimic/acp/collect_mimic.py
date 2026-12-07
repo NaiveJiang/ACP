@@ -224,6 +224,8 @@ def collect(args):
     delay_steps = DELAY_STEPS if checkpoint["args"].get("s17_actuators") else 0
     self_collision_weight = checkpoint["args"].get("self_collision_weight", 0.0)
     lejulab_physics = checkpoint["args"].get("lejulab_physics", False)
+    if args.require_lejulab_physics and not lejulab_physics:
+        raise ValueError("Select a checkpoint trained with --lejulab_physics")
     primitive_soles = checkpoint["args"].get("primitive_soles", False)
     mdp = MDP(
         kin, motion, torch.tensor(default_joint_pos_list(), device=args.device),
@@ -248,8 +250,9 @@ def collect(args):
         "attempts": [],
         "successful_rollouts": 0,
         "completed": False,
-        "force_method": "mujoco_warp.contact_force after each physics step; no CPU re-solve",
+        "force_method": None if args.amp_only else "mujoco_warp.contact_force after each physics step; no CPU re-solve",
         "physics_dt": PHYSICS_DT,
+        "lejulab_physics": lejulab_physics,
         "s17_actuators": bool(delay_steps),
         "self_collision_weight": self_collision_weight,
         "primitive_soles": primitive_soles,
@@ -275,9 +278,10 @@ def collect(args):
         box_friction_range=None if box is None else (box, box),
         primitive_soles=primitive_soles, lejulab_physics=lejulab_physics,
     )
-    recorder = SolvedContactRecorder(env, args.force_threshold)
+    recorder = None if args.amp_only else SolvedContactRecorder(env, args.force_threshold)
     env.substep_callback = recorder
-    clips = range(min(args.max_clips or len(motion.names), len(motion.names)))
+    clips = ([motion.names.index(name) for name in dict.fromkeys(args.clip)] if args.clip
+             else range(min(args.max_clips or len(motion.names), len(motion.names))))
     for clip in clips:
         start, end = int(motion.clip_start[clip]), int(motion.clip_end[clip])
         episode = episodes[motion.names[clip]] if episodes is not None else None
@@ -315,17 +319,19 @@ def collect(args):
                 action = policy.project_action(
                     action + args.action_noise * torch.randn_like(action)
                 )
-                recorder.begin(len(states))
+                if recorder is not None:
+                    recorder.begin(len(states))
                 transition = env.step(action)
                 if episodes is not None:
                     observations.append(transition["o"][0].cpu().numpy())
                 if "self_overlap" in transition and bool(transition["valid"][0]):
                     overlaps.append(float(transition["self_overlap"][0]))
-                contact, raw = recorder.finish()
+                if recorder is not None:
+                    contact, raw = recorder.finish()
+                    contacts.append(contact)
+                    raw_records.append(raw)
                 states.append(transition["s1"][0].cpu().numpy())
                 actions.append(action[0].cpu().numpy())
-                contacts.append(contact)
-                raw_records.append(raw)
                 reference_frames.append(int(env.f[0]))
                 valid &= bool(transition["valid"][0])
                 terminated |= bool(transition["term"][0])
@@ -334,7 +340,7 @@ def collect(args):
                 if bool(transition["done"][0]):
                     break
             states, actions = np.asarray(states), np.asarray(actions)
-            raw = np.concatenate(raw_records)
+            raw = np.concatenate(raw_records) if recorder is not None else np.empty((0, len(RAW_COLUMNS)))
             final_reference = (
                 torch.cat((motion.root_p[end], mat_to_quat(motion.root_R[end])))
                 .cpu()
@@ -411,6 +417,8 @@ def collect(args):
                 xy_error = np.linalg.norm(alignment["qpos"][:, :2] - alignment["reference_qpos"][:, :2], axis=1)
                 entry["max_xy_error_m"] = float(xy_error.max())
             if not reasons:
+                report["successful_rollouts"] += 1
+            if not reasons and recorder is not None:
                 boxes = motion.clip_boxes[clip, int(variant[0])].cpu().numpy()
                 entry["motion"], entry["contacts"] = save_success(
                     args.output,
@@ -423,7 +431,6 @@ def collect(args):
                     kin,
                     args.force_threshold,
                 )
-                report["successful_rollouts"] += 1
                 if episodes is not None:
                     path, count, events = frax_rollout.save_samples(
                         args.output, name, alignment, actions, args.min_support_steps, args.force_threshold
@@ -433,15 +440,15 @@ def collect(args):
                     report["touchdown_events"] += events
             report["attempts"].append(entry)
             write_manifest(args.output, report)
-            print(
-                f"{name}: {'exported' if not reasons else 'rejected: ' + ', '.join(reasons)}",
-                flush=True,
-            )
+            status = "complete" if args.amp_only else "exported"
+            if reasons:
+                status = "rejected: " + ", ".join(reasons)
+            print(f"{name}: {status}", flush=True)
     env.substep_callback = None
     report["completed"] = True
     write_manifest(args.output, report)
     print(
-        f"Exported {report['successful_rollouts']} successful rollouts to {args.output}"
+        f"{report['successful_rollouts']} successful rollouts in {args.output}"
     )
     if episodes is not None:
         print(f"Exported {report['valid_samples']} full 1.5 s windows and {report['touchdown_events']} touchdown events")
@@ -457,6 +464,9 @@ def main():
     source.add_argument("--upstream-roban", type=Path, help="Frax S17 upstream library")
     source.add_argument("--planned-reference", type=Path, help="LMM command-scenario reference library")
     parser.add_argument("--case", action="append", help="Upstream case to collect; repeat to select multiple")
+    parser.add_argument("--clip", action="append", help="Reference clip name; repeat to select multiple")
+    parser.add_argument("--require-lejulab-physics", action="store_true")
+    parser.add_argument("--amp-only", action="store_true", help="Record simulated states without contact-force labels")
     parser.add_argument("--window-seconds", type=float, default=8.0,
                         help="Duration of each upstream rollout; 0 keeps entire source clips")
     parser.add_argument("--min-support-steps", type=int, default=5,
@@ -471,6 +481,10 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args()
+    if args.amp_only and (args.upstream_roban or args.planned_reference):
+        parser.error("--amp-only expects normal reference motions")
+    if args.clip and (args.upstream_roban or args.planned_reference or args.max_clips):
+        parser.error("--clip selects named reference motions and cannot be combined with upstream capture or --max-clips")
     if (
         args.attempts < 1
         or args.max_steps < 0

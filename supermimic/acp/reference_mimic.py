@@ -19,8 +19,8 @@ class ReferenceCfg:
     root_reference: str = "world"
 
     def __post_init__(self):
-        if self.root_reference not in ("world", "local", "body-heading"):
-            raise ValueError("root_reference must be world, local or body-heading")
+        if self.root_reference not in ("world", "local", "body-heading", "world-links"):
+            raise ValueError(f"Unknown root reference mode: {self.root_reference}")
 
     @property
     def body_reference(self):
@@ -35,6 +35,18 @@ class ReferenceTask:
         )
         self.frame_dim = 15 + 2 * NUM_J
         self.joint_goal_offset = 15
+        if cfg.root_reference == "world-links":
+            motion = self.motion
+            kin = mdp.kin
+            self.link_indices = [i for i, j in enumerate(kin.joint_idx) if j >= 0]
+            self.frame_dim += 6 * len(self.link_indices)
+            rotations = kin.forward(
+                motion.root_p, motion.root_R, motion.root_v, motion.root_w,
+                motion.q, motion.qd, all_bodies=True,
+            )[1]
+            self.link_rotation = mat_to_6d(
+                motion.root_R.transpose(-1, -2).unsqueeze(-3) @ rotations[:, self.link_indices]
+            ).flatten(1)
         if cfg.body_reference:
             self.joint_goal_offset = 12
             self.frame_dim = self.joint_goal_offset + 2 * NUM_J + 3 * len(mdp.kin.tracked_idx)
@@ -58,9 +70,10 @@ class ReferenceTask:
             body = root_frame_vectors(R, motion.body_p[future] - p.unsqueeze(-2))
             return self.body_command(state, (R, v, w, q, qd), body, motion.boxes(frames, variants))
         anchor = (motion.root_p[frames], motion.root_R[frames]) if self.cfg.root_reference == "local" else None
-        return self.command_from_reference(state, window, motion.boxes(frames, variants), anchor=anchor)
+        links = self.link_rotation[future] if self.cfg.root_reference == "world-links" else None
+        return self.command_from_reference(state, window, motion.boxes(frames, variants), anchor=anchor, links=links)
 
-    def command_from_reference(self, state, window, boxes, *, anchor=None):
+    def command_from_reference(self, state, window, boxes, *, anchor=None, links=None):
         """Encode an externally planned window in the same order as training."""
         root_position, root_rotation, linear_velocity, angular_velocity, joint_position, joint_velocity = window
         if self.cfg.body_reference:
@@ -82,6 +95,11 @@ class ReferenceTask:
         orientation = mat_to_6d(inverse @ root_rotation)
         velocity = (inverse @ linear_velocity[..., None]).squeeze(-1)
         angular = (inverse @ angular_velocity[..., None]).squeeze(-1)
+        if self.cfg.root_reference == "world-links" and links is None:
+            rotations = self.mdp.kin.forward(*window, all_bodies=True)[1]
+            links = mat_to_6d(
+                root_rotation.transpose(-1, -2).unsqueeze(-3) @ rotations[..., self.link_indices, :, :]
+            ).flatten(-2)
         reference = torch.cat(
             (
                 position,
@@ -90,6 +108,7 @@ class ReferenceTask:
                 angular,
                 joint_position,
                 joint_velocity,
+                *((links,) if links is not None else ()),
             ),
             -1,
         ).flatten(1)

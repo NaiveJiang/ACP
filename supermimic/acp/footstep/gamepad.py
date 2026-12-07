@@ -3,12 +3,22 @@ import ctypes as C
 from ctypes.util import find_library
 import platform
 from pathlib import Path
+import sys
 import time
 
 import torch
 
 from ...rotations import yaw_mat
 from ..motion import CONTROL_DT
+
+
+def find_sdl_library():
+    local = Path(sys.prefix) / "lib/libSDL3.so.0"
+    vendored = (Path.home() / "lejulab_platform/src/leju-joystick/3rd_party"
+                / platform.machine() / "SDL/lib/libSDL3.so.0")
+    return (str(local) if local.is_file() else None) or find_library("SDL3") or (
+        str(vendored) if vendored.is_file() else None
+    )
 
 
 class Gamepad:
@@ -23,9 +33,7 @@ class Gamepad:
     _RIGHT_TRIGGER = 5
 
     def __init__(self, library=None, *, wait=0.):
-        vendored = (Path.home() / "lejulab_platform/src/leju-joystick/3rd_party"
-                    / platform.machine() / "SDL/lib/libSDL3.so.0")
-        library = library or find_library("SDL3") or (str(vendored) if vendored.is_file() else None)
+        library = library or find_sdl_library()
         if not library:
             raise RuntimeError("SDL3 not found; supply --gamepad-library PATH")
         self.sdl = C.CDLL(library)
