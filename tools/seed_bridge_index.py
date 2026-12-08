@@ -87,7 +87,7 @@ def build(data, output, workers=12):
 
 
 class BridgeIndex:
-    def __init__(self, folder):
+    def __init__(self, folder, allowed=None):
         import torch
 
         self.torch = torch
@@ -110,6 +110,13 @@ class BridgeIndex:
         for i in range(0, self.frames, 131072):
             x = self.f[i : i + 131072]
             self.norm[i : i + len(x)] = (x * x).sum(1)
+        self.allowed = np.ones(len(rows), dtype=bool) if allowed is None else np.array([name in allowed for name in self.names])
+        self.pool_size = int(self.allowed.sum())
+        self.excluded = torch.as_tensor(np.repeat(~self.allowed, lengths), device=dev)
+        rng = np.random.default_rng(42)
+        subset = np.zeros(len(rows), dtype=bool)
+        subset[rng.choice(np.flatnonzero(self.allowed), min(256, self.pool_size), replace=False)] = True
+        self.quick_excluded = torch.as_tensor(np.repeat(~subset, lengths), device=dev)
         self.invalid = {}
         for n in WINDOWS:
             ix = self.ends[:, None] - np.arange(1, n)
@@ -117,7 +124,7 @@ class BridgeIndex:
                 ix[(ix >= 0) & (ix <= self.frames - n)], device=dev
             )
 
-    def query(self, a, b, interrupt):
+    def query(self, a, b, interrupt, quick=False):
         torch = self.torch
         pair = np.asarray([a, b], dtype=np.float32)
         if pair.shape != (2, WIDTH) or not np.isfinite(pair).all():
@@ -142,6 +149,7 @@ class BridgeIndex:
                     + 0.08 * angle.square()
                     + 0.0005
                 )
+                score.masked_fill_((self.quick_excluded if quick else self.excluded)[:count], torch.inf)
                 score[self.invalid[n]] = torch.inf
                 val, idx = torch.min(score, dim=0)
                 if val.item() < best:

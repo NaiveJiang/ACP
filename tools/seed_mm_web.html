@@ -20,10 +20,10 @@ nav{display:flex;gap:4px;margin-bottom:18px}nav button{color:#244a40;background:
 <label for="scope">衔接检索</label><select id="scope"><option value="full">全库匹配</option><option value="quick">快速预览</option></select>
 <button id="submit">生成并播放</button></div>
 <output aria-live="polite" id="status"></output></form>
-<div class="grid"><article><h2>动作回放</h2><video id="player" controls muted playsinline preload="metadata"></video><p id="caption"></p></article>
+<div class="grid"><article><h2>S17 动作回放</h2><video id="player" controls muted playsinline preload="metadata"></video><p id="caption"></p></article>
 <aside><h2>片段时间线</h2><div id="parts"></div></aside></div>
 </section>
-<section id="livePanel" hidden><div class="grid"><article><h2>实时动作</h2><canvas id="scene" width="800" height="500"></canvas><p id="liveState" role="status"></p></article>
+<section id="livePanel" hidden><div class="grid"><article><h2>S17 实时动作</h2><canvas id="scene" width="800" height="500"></canvas><p id="liveState" role="status"></p></article>
 <aside><h2>指令对话</h2><div id="chatLog" class="chat" aria-live="polite"></div>
 <form id="chatForm"><label for="chatText">下一条动作指令</label><textarea rows="2" id="chatText" required placeholder="向左转90度，然后再往前跑"></textarea>
 <div class="row"><small>移动未指定时长会持续，发送「停下」可收步。</small><button id="sendChat" disabled>发送</button></div></form></aside></div></section>
@@ -49,7 +49,15 @@ function show(id,manifest,play){
 }
 function mark(){for(const e of entries)e.btn.classList.toggle('active',player.currentTime>=e.t&&player.currentTime<e.end)}
 player.addEventListener('timeupdate',mark);
-api('/api/jobs/example').then(r=>{if(!generation)show('example',r.manifest,false)}).catch(()=>{});
+async function example(){
+ while(!generation){
+  const r=await api('/api/jobs/example');
+  if(r.status==='done'){if(!generation)show('example',r.manifest,false);return}
+  if(r.status==='error')return;
+  await new Promise(resolve=>setTimeout(resolve,1000));
+ }
+}
+example().catch(()=>{});
 byId('form').onsubmit=async event=>{
  event.preventDefault();generation++;submit.disabled=true;statusLine.textContent='正在提交指令…';
  try{

@@ -21,7 +21,8 @@ def pack(clip, start, length):
 
 
 class LiveLibrary:
-    def __init__(self, data, cache_dir=None):
+    def __init__(self, data, cache_dir=None, allowed=None, loader=load, catalog_file=None):
+        self.loader = loader
         self.templates = {}
         self.turns = {}
         files = [
@@ -31,6 +32,8 @@ class LiveLibrary:
             Path(__file__).with_name("play_seed_mm.py"),
             Path(__file__).with_name("seed_language_plan.py"),
         ]
+        if catalog_file:
+            files.append(catalog_file)
         signature = hashlib.sha256(
             str(
                 [
@@ -50,11 +53,11 @@ class LiveLibrary:
         with (data / "motions.csv").open() as f:
             self.paths = {
                 r["filename"]: data / r["move_soma_uniform_path"]
-                for r in csv.DictReader(f)
+                for r in csv.DictReader(f) if allowed is None or r["filename"] in allowed
             }
         with (data / "events.jsonl").open() as f:
             self.records = [
-                (r["filename"], e) for r in map(json.loads, f) for e in r["events"]
+                (r["filename"], e) for r in map(json.loads, f) if r["filename"] in self.paths for e in r["events"]
             ]
 
         for action in (
@@ -97,12 +100,12 @@ class LiveLibrary:
                     if name in names:
                         continue
                     names.add(name)
-                    clip = load(self.paths[name])
+                    clip = self.loader(self.paths[name])
                     i = max(0, round(start * FPS))
                     n = min(len(clip.p) - i, round(end * FPS) - i)
                     if n >= 12:
                         clips.append(
-                            {"name": name, "action": action, "frames": pack(clip, i, n)}
+                            {"name": name, "action": action, "start": i, "frames": pack(clip, i, n)}
                         )
                     if len(names) >= 16:
                         break
@@ -135,13 +138,14 @@ class LiveLibrary:
             query["angle_deg"] = angle
         if gait:
             query["gait"] = gait
-        return select(query, self.records, self.paths, 32)
+        return select(query, self.records, self.paths, 32, loader=self.loader)
 
     def from_pick(self, action, pick):
-        clip = load(self.paths[pick["clip"]])
+        clip = self.loader(self.paths[pick["clip"]])
         return {
             "name": pick["clip"],
             "action": action,
+            "start": pick["start"],
             "frames": pack(clip, pick["start"], pick["frames"]),
         }
 
@@ -192,17 +196,17 @@ class LiveLibrary:
         k = np.argmin(np.where(valid, error / 10 + idx[:, 1], np.inf))
         j, i, n = map(int, idx[k, 2:])
         m = self.turns[action][j]
-        return {**m, "frames": m["frames"][i : i + n]}
+        return {**m, "start": m["start"] + i, "frames": m["frames"][i : i + n]}
 
     def setup(self):
         return self.ready_setup
 
     def build_setup(self):
         rest = self.motion("idle")
-        c = load(self.paths[rest["name"]])
+        c = self.loader(self.paths[rest["name"]])
         return dict(
             rest=rest,
-            parents=c.parents,
+            parents=getattr(c, "parents", []),
             names=NAMES,
             landmarks=LANDMARKS,
             fps=FPS,

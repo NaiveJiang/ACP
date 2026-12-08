@@ -4,14 +4,16 @@ import argparse
 import json
 import os
 import re
-import subprocess
-import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+os.environ.setdefault("MUJOCO_GL", "egl")
+import numpy as np
+from tools.seed_s17_web_render import RobotLibrary, Camera, aligned
+from tools.play_seed_mm import select, FPS
 from tools.seed_language_plan import parse
 from tools.seed_live import LiveLibrary, pack
 from types import SimpleNamespace
@@ -83,46 +85,58 @@ class WebCommandParser:
             return self.model.parse(text)
 
 
-def generate(key, text, data, folder, full, stages):
+def generate(key, text, server, full, stages):
+    import imageio_ffmpeg
+
     try:
-        update(key, status="running", message="正在检索语言标签并测量候选轨迹")
-        command = [
-            sys.executable,
-            "-u",
-            "-m",
-            "tools.play_seed_mm",
-            text,
-            "--plan-json",
-            json.dumps(stages),
-            "--data",
-            str(data),
-            "--out",
-            str(folder / (key + ".mp4")),
-            "--bridge-clips",
-            "0" if full else "256",
-        ]
-        with subprocess.Popen(
-            command,
-            cwd=ROOT,
-            env={**os.environ, "OPENBLAS_NUM_THREADS": "1"},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        ) as proc:
-            last = ""
-            for line in proc.stdout:
-                last = line.strip()
-                if last.startswith("Bridge search:"):
-                    update(
-                        key, message="正在匹配衔接片段 · " + last.split(":")[1].strip()
-                    )
-                elif last == "Render preview":
-                    update(key, message="正在生成回放视频")
-            if proc.wait():
-                raise RuntimeError(last or "选段或视频生成失败")
-        manifest = json.loads((folder / (key + ".json")).read_text())
-        update(key, status="done", message="回放已就绪", manifest=manifest)
-    except (OSError, ValueError, RuntimeError) as exc:
+        update(key, status="running", message="正在匹配动作与衔接片段")
+        picks = []
+        gait = None
+        for stage in stages:
+            query = dict(stage)
+            if query["action"] == "reversal" and gait:
+                query["gait"] = gait
+            pick = stage.get("selected_window") or select(
+                query, server.records, server.robots.paths, 32,
+                loader=lambda path: server.source_clip(path.name.removesuffix("_motion.npz")))
+            picks.append(pick)
+            gait = {"walk_forward": "walk", "run_forward": "run", "idle": None}.get(stage["action"], gait)
+        if picks[0]["action"] != "idle":
+            idle = server.live.motion("idle")
+            picks.insert(0, dict(action="initial_idle", clip=idle["name"], start=idle["start"],
+                                 frames=min(FPS, len(idle["frames"]))))
+        parts = []
+        idx = server.bridges
+        for pick in picks:
+            if parts:
+                prior = parts[-1]
+                a = server.speed.kin.bounds[prior["clip"]][0] + prior["start"] + prior["frames"] - 1
+                b = server.speed.kin.bounds[pick["clip"]][0] + pick["start"] + 1
+                seam = idx.query(idx.f[a].cpu().numpy(), idx.f[b].cpu().numpy(), False, quick=not full)
+                if seam:
+                    parts.append(dict(action="bridge", clip=seam["name"], start=seam["start"], frames=len(seam["frames"])))
+            parts.append(pick)
+        update(key, message="正在渲染 S17 回放")
+        camera = Camera(server.robots)
+        target = server.output / key
+        writer = imageio_ffmpeg.write_frames(str(target.with_suffix(".mp4")), (640, 400), fps=FPS,
+                                             codec="libx264", macro_block_size=1)
+        previous = None
+        try:
+            writer.send(None)
+            for part in parts:
+                q = aligned(server.robots.window(part["clip"], part["start"], part["frames"]), previous)
+                for pose in q:
+                    writer.send(camera.rgb(pose).tobytes())
+                previous = q[-1]
+        finally:
+            writer.close()
+            camera.renderer.close()
+        manifest = dict(instruction=text, fps=FPS, parts=parts, stages=stages, robot="biped_s17_ver",
+                        bridge_pool=idx.pool_size if full else min(256, idx.pool_size))
+        target.with_suffix(".json").write_text(json.dumps(manifest, ensure_ascii=False))
+        update(key, status="done", message="S17 回放已就绪", manifest=manifest)
+    except Exception as exc:
         update(key, status="error", message=str(exc))
 
 
@@ -142,7 +156,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if (
-            self.path not in ("/api/jobs", "/api/live/plan", "/api/live/bridge")
+            self.path not in ("/api/jobs", "/api/live/plan", "/api/live/bridge", "/api/live/frame")
             or self.headers.get_content_type() != "application/json"
         ):
             return self.reply(400, {"error": "请求格式错误"})
@@ -151,12 +165,17 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 8192:
                 raise ValueError("指令长度无效")
             payload = json.loads(self.rfile.read(size))
+            if self.path == "/api/live/frame":
+                pose = np.asarray(payload["pose"], dtype=float)
+                if pose.shape != (28,) or not np.isfinite(pose).all() or abs(np.linalg.norm(pose[3:7]) - 1) > .001:
+                    raise ValueError("无效的 S17 姿态")
+                return self.reply(200, self.server.render_worker.submit(self.server.frame, pose).result(), "image/jpeg")
             if self.path == "/api/live/bridge":
                 match = self.server.bridges.query(
                     payload["entry"], payload["exit"], bool(payload.get("interrupt"))
                 )
                 return self.reply(
-                    200, {"match": match, "clips": len(self.server.bridges.names)}
+                    200, {"match": self.server.robots.attach(match) if match else None, "clips": self.server.bridges.pool_size}
                 )
             text = payload["text"].strip()
             stages = self.server.parse_command(text)
@@ -208,6 +227,7 @@ class Handler(BaseHTTPRequestHandler):
                         segment = slice(i, i + pick["frames"])
                         motion = {
                             "name": pick["clip"],
+                            "start": pick["start"],
                             "action": action,
                             "frames": pack(
                                 SimpleNamespace(p=kin.p[segment], yaw=kin.y[segment]),
@@ -223,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
                             if action == "reversal" and gait in ("walk", "run")
                             else None,
                         )
-                    plan.append({"stage": stage, "motion": motion})
+                    plan.append({"stage": stage, "motion": self.server.robots.attach(motion)})
                     gait = {
                         "walk_forward": "walk",
                         "walk_backward": "walk",
@@ -236,13 +256,13 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             jobs[key] = {"status": "queued", "message": "已加入生成队列"}
         worker.submit(
-            generate, key, text, self.server.data, self.server.output, full, stages
+            generate, key, text, self.server, full, stages
         )
         self.reply(202, {"id": key})
 
     def do_GET(self):
         if self.path == "/api/live/setup":
-            return self.reply(200, self.server.live.setup())
+            return self.reply(200, self.server.setup)
         if self.path == "/live.js":
             return self.reply(
                 200,
@@ -257,8 +277,7 @@ class Handler(BaseHTTPRequestHandler):
         route, key = match.groups()
         with lock:
             info = jobs.get(key, {}).copy()
-        example = ROOT / "logs/seed_language_demo/full_library"
-        base = example if key == "example" else self.server.output / key
+        base = self.server.output / key
         if (
             not info
             and base.with_suffix(".json").is_file()
@@ -311,6 +330,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path)
+    parser.add_argument("--s17-data", type=Path, help="S17 平地重映射目录")
+    parser.add_argument("--robot-dir", type=Path, default=Path.home() / "kuavo_amp_mjlab/src/mjlab/asset_zoo/robots/biped_s17_ver")
     parser.add_argument("--port", type=int, default=8787)
     args = parser.parse_args()
     data = args.data or next(
@@ -323,18 +344,32 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.parse_command = WebCommandParser(ROOT / "logs/seed_nlu_001/model")
     server.data = data.resolve()
-    server.output = ROOT / "logs/seed_web"
-    server.live = LiveLibrary(server.data, server.output)
+    cache = ROOT / "logs/seed_web"
+    directory = args.s17_data or data.parent / "walk_run_s17_frax_023_flat"
+    server.robots = RobotLibrary(directory, args.robot_dir)
+    allowed = set(server.robots.paths)
+    server.output = cache / ("s17_" + directory.name)
     server.output.mkdir(parents=True, exist_ok=True)
-    server.bridges = BridgeIndex(build(server.data, server.output))
-    server.bridges.query([0.0] * 42, [0.0] * 42, False)
+    server.bridges = BridgeIndex(build(server.data, cache), allowed)
     server.speed_lock = threading.Lock()
-    server.speed = SpeedLibrary(
-        server.data,
-        ROOT / "logs/seed_e5_constraints_001",
-        ROOT / "logs/seed_e5_backbone",
-        ROOT / "logs/seed_e5_pilot_001",
-    )
+    server.speed = SpeedLibrary(server.data, ROOT / "logs/seed_e5_constraints_001",
+                                ROOT / "logs/seed_e5_backbone", ROOT / "logs/seed_e5_pilot_001", allowed)
+    server.records = [(k, e) for k, e in server.speed.events if k in allowed]
+    def source_clip(name):
+        start, end = server.speed.kin.bounds[name]
+        return SimpleNamespace(p=server.speed.kin.p[start:end], yaw=server.speed.kin.y[start:end])
+    server.source_clip = source_clip
+    server.live = LiveLibrary(server.data, cache, allowed, lambda path: source_clip(path.stem), directory / "index.jsonl")
+    setup = json.loads(server.live.setup())
+    setup["rest"] = server.robots.attach(setup["rest"])
+    server.setup = json.dumps(setup, separators=(",", ":")).encode()
+    server.render_worker = ThreadPoolExecutor(max_workers=1)
+    camera = server.render_worker.submit(Camera, server.robots).result()
+    server.frame = camera.jpeg
+    if not all((server.output / ("example" + ext)).is_file() for ext in (".json", ".mp4")):
+        text = "向前走2秒，然后向左转90度，再向前跑5秒，最后停下"
+        jobs["example"] = {"status": "queued", "message": "正在准备 S17 示例"}
+        worker.submit(generate, "example", text, server, True, server.parse_command(text))
     server.serve_forever()
 
 

@@ -148,7 +148,7 @@ def reversal_metrics(seg):
     return float(angle), float(min(sa, sb) * FPS / k), float(lateral.max())
 
 
-def select(stage, records, paths, count):
+def select(stage, records, paths, count, loader=load):
     action = stage["action"]
     turning = action.startswith("turn_")
     if "steps" in stage or action not in (
@@ -166,7 +166,7 @@ def select(stage, records, paths, count):
     candidates = shortlist(stage, records, count)
     best = None
     for name, event in candidates:
-        clip = load(paths[name])
+        clip = loader(paths[name])
         start = max(0, int(np.ceil(event["start_time"] * FPS - 1e-5)))
         end = min(len(clip.p), round(event["end_time"] * FPS))
         lengths = (
@@ -242,8 +242,8 @@ def select(stage, records, paths, count):
         "start": i,
         "frames": n,
         "source_event": event,
-        "forward_mps": round(speed, 3),
-        "yaw_deg": round(turn, 2),
+        "forward_mps": round(float(speed), 3),
+        "yaw_deg": round(float(turn), 2),
     }
 
 

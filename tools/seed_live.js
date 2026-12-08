@@ -3,12 +3,32 @@ const el=id=>document.getElementById(id);
 const canvas=el('scene'), ctx=canvas.getContext('2d');
 let setup, loading, idle, pose, prev, current, queue=[], active, revision=0;
 let responseTiming=null;
-let pendingBridge=null, goalYaw=0, live=false, last=0, accumulator=0, frameCount=0;
+let pendingBridge=null, robotGoalYaw=0, goalYaw=0, live=false, last=0, accumulator=0, frameCount=0;
 const nameOf=a=>({idle:'站定',sidestep_left:'向左侧移',sidestep_right:'向右侧移',walk_forward:'向前走',walk_backward:'后退',run_forward:'向前跑',turn_left:'左转',turn_right:'右转',reversal:'折返',bridge:'动作衔接'})[a]||a;
 const wrap=x=>Math.atan2(Math.sin(x),Math.cos(x));
 const isTravel=a=>['walk_forward','walk_backward','run_forward','sidestep_left','sidestep_right'].includes(a);
 const gait=a=>a==='run_forward'?'run':isTravel(a)?'walk':null;
-let left,right;
+let left,right,robotPose,rendering=false,lastDrawn=-1;
+function rootYaw(q){
+ const [w,x,y,z]=q.slice(3,7);
+ return Math.atan2(2*(w*z+x*y),1-2*(y*y+z*z));
+}
+function multiply([w,x,y,z],[a,b,c,d]){
+ return [w*a-x*b-y*c-z*d,w*b+x*a+y*d-z*c,w*c-x*d+y*a+z*b,w*d+x*c-y*b+z*a];
+}
+function turnQuat(yaw){return [Math.cos(yaw/2),0,0,Math.sin(yaw/2)]}
+function robotFrame(c,age,t,w){
+ const row=c.m.robot[c.i], base=c.m.robot[c.from], origin=c.robotOrigin;
+ const angle=c.robotAngle+c.robotError*t, co=Math.cos(angle), si=Math.sin(angle);
+ const x=row[0]-base[0], y=row[1]-base[1], q=row.slice();
+ q[0]=origin[0]+co*x-si*y;q[1]=origin[1]+si*x+co*y;
+ q[2]+=w*(origin[2]-base[2]);
+ for(let j=7;j<q.length;j++)q[j]+=w*(origin[j]-base[j]);
+ let rot=multiply(turnQuat(angle),row.slice(3,7));
+ const delta=c.rotationOffset.map((v,j)=>w*v+(j===0?1-w:0));
+ rot=multiply(delta.map(v=>v/Math.hypot(...delta)),rot);
+ q.splice(3,4,...rot);return q;
+}
 function yaw(p){return Math.atan2(p[right+2]-p[left+2],p[left]-p[right])}
 function decode(m){return {...m,frames:m.frames.map(row=>Float64Array.from(row,x=>x/1000))}}
 function features(p,v){const y=yaw(p),s=Math.sin(y),c=Math.cos(y),f=[];
@@ -19,7 +39,11 @@ function diff(a,b){let x=0;for(let i=0;i<a.length;i++)x+=(a[i]-b[i])**2;return x
 function incoming(m,i=0){return features(m.frames[i+1],m.frames[i])}
 function setClip(m,from=0,correct=null){
  const base=m.frames[from], angle=yaw(pose)-yaw(base), endYaw=yaw(m.frames.at(-1))+angle;
- current={m,i:from,from,base,origin:pose.slice(),angle,error:correct==null?0:wrap(correct-endYaw),delta:null};
+ const robotAngle=rootYaw(robotPose)-rootYaw(m.robot[from]);
+ const first=multiply(turnQuat(robotAngle),m.robot[from].slice(3,7));
+ let offset=multiply(robotPose.slice(3,7),first.map((v,i)=>i?-v:v));
+ if(offset[0]<0)offset=offset.map(v=>-v);
+ current={robotOrigin:robotPose.slice(),robotAngle,rotationOffset:offset,robotError:correct==null?0:wrap(robotGoalYaw-rootYaw(m.robot.at(-1))-robotAngle),m,i:from,from,base,origin:pose.slice(),angle,error:correct==null?0:wrap(correct-endYaw),delta:null};
 }
 let seamVersion=0, matching=false;
 async function nextStage(interrupt=false){
@@ -29,6 +53,7 @@ async function nextStage(interrupt=false){
  active.remaining=stage.duration_s==null?(queue.length&&isTravel(stage.action)?motion.frames.length:Infinity):Math.max(1,Math.round(stage.duration_s*30));
  goalYaw=yaw(pose);
  if(stage.action.startsWith('turn_'))goalYaw+=(stage.action==='turn_left'?1:-1)*stage.angle_deg*Math.PI/180;
+ robotGoalYaw=rootYaw(robotPose)+wrap(goalYaw-yaw(pose));
  const a=features(pose,prev),b=incoming(motion);
  let bridge=null;
  if(current){
@@ -64,6 +89,7 @@ function sample(){
  if(!c.delta)c.delta=q.map((x,k)=>c.origin[k]-x);
  const u=Math.min(1,age/6), w=1-u*u*(3-2*u);
  for(let k=0;k<q.length;k++)q[k]+=w*c.delta[k];
+ robotPose=robotFrame(c,age,t,w);
  prev=pose;pose=q;c.i++;frameCount++;
  if(responseTiming && age>=1 && !responseTiming.moved)responseTiming.moved=true;
 }
@@ -86,17 +112,17 @@ function tick(){
  current.i--;prev=pose;
  }else nextStage();
 }
-function draw(){if(!pose)return;
- const w=canvas.width,h=canvas.height;
- ctx.fillStyle='#edf2f6';ctx.fillRect(0,0,w,h);
- function proj(x,y,z){x-=pose[0];z-=pose[2];return [w*.50+145*(.8*x+.6*z),h*.86-145*(y+.22*z-.165*x)]}
- function line(a,b,color,width){ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke()}
- const x=Math.floor(pose[0]),z=Math.floor(pose[2]);
- for(let n=-9;n<=9;n++){line(proj(x+n,0,z-9),proj(x+n,0,z+9),'#b7c9ce',1);line(proj(x-9,0,z+n),proj(x+9,0,z+n),'#b7c9ce',1)}
- function pt(j){return proj(pose[3*j],pose[3*j+1],pose[3*j+2])}
- for(let j=1;j<setup.parents.length;j++){const parent=setup.parents[j];if(parent>=0)line(pt(parent),pt(j),setup.names[j].startsWith('Left')?'#ce7827':'#245275',7)}
- const a=pt(setup.names.indexOf('Head')),b=pt(setup.names.indexOf('HeadEnd'));
- ctx.fillStyle='#245275';ctx.beginPath();ctx.arc((a[0]+b[0])/2,(a[1]+b[1])/2,11,0,2*Math.PI);ctx.fill();
+async function draw(){
+ if(!robotPose||rendering||lastDrawn===frameCount)return;
+ rendering=true;const renderedFrame=frameCount;
+ try{
+   const response=await fetch('/api/live/frame',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pose:robotPose})});
+   if(!response.ok)throw Error('S17 帧渲染失败');
+   const bitmap=await createImageBitmap(await response.blob());
+   ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();
+   lastDrawn=renderedFrame;
+ }catch(error){el('liveState').textContent=error.message;return}
+ finally{rendering=false}
  if(responseTiming?.moved){
  const ms=Math.round(performance.now()-responseTiming.start);
  canvas.dataset.responseMs=ms;
@@ -113,7 +139,7 @@ async function init(){
  el('liveState').textContent='正在载入实时动作库…';
  const data=await api('/api/live/setup');setup=data;
  left=data.names.indexOf('LeftLeg')*3;right=data.names.indexOf('RightLeg')*3;
- idle=decode(data.rest);pose=idle.frames[0].slice();prev=pose;
+ idle=decode(data.rest);robotPose=idle.robot[0].slice();pose=idle.frames[0].slice();prev=pose;
  nextStage();el('sendChat').disabled=false;
 }
 function prepare(){if(!loading)loading=init().catch(e=>{loading=null;el('liveState').textContent=e.message})}

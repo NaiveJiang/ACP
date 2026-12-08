@@ -83,7 +83,8 @@ def main():
 
 
 class SpeedLibrary:
-    def __init__(self, data, index, model, cache):
+    def __init__(self, data, index, model, cache, allowed=None):
+        self.allowed = allowed
         self.kin = Kinematics(index_dir(data, Path("logs/seed_web")))
         groups = defaultdict(list)
         self.events = []
@@ -117,6 +118,8 @@ class SpeedLibrary:
 
             w = build_windows(kin, self.events, ("", a, duration, GENERIC[a][1]))
         ids = np.flatnonzero(w[:, 0] >= 0)
+        if self.allowed is not None:
+            ids = np.asarray([i for i in ids if self.events[i][0] in self.allowed], dtype=int)
         if a in LINEAR:
             ids = np.array(
                 [
