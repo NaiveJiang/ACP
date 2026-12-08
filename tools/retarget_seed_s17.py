@@ -834,41 +834,137 @@ def fit_arm_directions(q, geom, source, palm_axes=None):
             confidence = np.linalg.norm(palm, axis=1)
             palm /= np.maximum(confidence[:, None], 1e-8)
             angular_jac = np.empty_like(jac)
-        prev = q[0, cols].copy()
-        prev[-1] = -np.arccos(np.clip(upper[0] @ lower[0], -1., 1.))
-        for i, pose in enumerate(q):
-            angles = prev.copy()
-            d.qpos[geom.addresses] = pose
-            for _ in range(35 if i == 0 else 8):
+        bounds = m.jnt_range[ids]
+        # Axial twist becomes poorly observable as the elbow straightens.
+        # Keep the anatomical branch feasible before a new bend defines it.
+        rest = np.zeros(4)
+
+        def arm_task(i, angles):
+            d.qpos[m.jnt_qposadr[ids]] = angles
+            mujoco.mj_kinematics(m, d)
+            mujoco.mj_comPos(m, d)
+            rotation = d.xmat[torso].reshape(3, 3)
+            directions = np.diff(d.xpos[bodies], axis=0) / lengths[:, None]
+            error = (np.stack((upper[i], lower[i])) @ rotation.T - directions).ravel()
+            rows = []
+            for body in bodies:
+                mujoco.mj_jac(m, d, jac, None, d.xpos[body], body)
+                rows.append(jac[:, m.jnt_dofadr[ids]])
+            J = (np.diff(rows, axis=0) / lengths[:, None, None]).reshape(6, 4)
+            return J, error, rotation, directions
+
+        def palm_twist(i, rotation, directions):
+            axis = directions[1]
+            # Virtual palm normal: palms face medially in the S17 neutral pose.
+            normal = d.xmat[bodies[2]].reshape(3, 3)[:, 1] * (-1 if side == "l" else 1)
+            goal = rotation @ palm[i]
+            twist = np.arctan2(axis @ np.cross(normal, goal), normal @ goal)
+            mujoco.mj_jacBody(m, d, None, angular_jac, bodies[2])
+            return axis @ angular_jac[:, m.jnt_dofadr[ids]], np.clip(twist, -.7, .7)
+
+        def fit_order(order, independent=False):
+            prev = rest.copy()
+            prev[-1] = -np.arccos(np.clip(upper[order[0]] @ lower[order[0]], -1., 1.))
+            trajectory = np.empty((len(q), 4))
+            cost = 0.0
+            for t, i in enumerate(order):
+                pose = q[i]
+                if independent:
+                    prev = rest.copy()
+                    prev[-1] = -np.arccos(np.clip(upper[i] @ lower[i], -1., 1.))
+                angles = prev.copy()
+                d.qpos[geom.addresses] = pose
+                for _ in range(35 if t == 0 or independent else 8):
+                    J, error, rotation, directions = arm_task(i, angles)
+                    if palm_axes is not None:
+                        row, twist = palm_twist(i, rotation, directions)
+                        weight = .18 * confidence[i]
+                        J = np.vstack((J, weight * row))
+                        error = np.r_[error, weight * twist]
+                    flex = np.linalg.norm(np.cross(upper[i], lower[i]))
+                    axial = .004 + .06 * (1. - flex) ** 4
+                    posture = np.array([.003, .001, axial, .001])
+                    system = J.T @ J + np.diag(.02 + posture)
+                    rhs = J.T @ error + .018 * (prev - angles) + posture * (rest - angles)
+                    step = np.linalg.solve(system, rhs)
+                    updated = np.clip(angles + np.clip(step, -.22, .22), *bounds.T)
+                    if t and not independent:
+                        updated = np.clip(updated, prev - .24, prev + .24)
+                    change = np.max(abs(updated - angles))
+                    angles = updated
+                    if change < 1e-4:
+                        break
+                trajectory[i] = angles
                 d.qpos[m.jnt_qposadr[ids]] = angles
                 mujoco.mj_kinematics(m, d)
-                mujoco.mj_comPos(m, d)
-                rotation = d.xmat[torso].reshape(3, 3)
-                directions = np.diff(d.xpos[bodies], axis=0) / lengths[:, None]
-                error = (np.stack((upper[i], lower[i])) @ rotation.T - directions).ravel()
-                rows = []
-                for body in bodies:
-                    mujoco.mj_jac(m, d, jac, None, d.xpos[body], body)
-                    rows.append(jac[:, m.jnt_dofadr[ids]])
-                J = (np.diff(rows, axis=0) / lengths[:, None, None]).reshape(6, 4)
+                fitted = np.diff(d.xpos[bodies], axis=0) / lengths[:, None]
+                cost += np.sum((fitted - np.stack((upper[i], lower[i])) @ rotation.T) ** 2)
+                cost += .003 * np.sum((angles - prev) ** 2)
+                prev = angles
+            return trajectory, cost
+
+        angles, cost = fit_order(range(len(q)))
+        near_limit = np.minimum(angles - bounds[:, 0], bounds[:, 1] - angles) < np.deg2rad(2)
+        # A constrained forward solve may stay on an infeasible shoulder
+        # branch after a turn. Try the other temporal boundary and compare
+        # complete trajectories so there is no discontinuity at a splice.
+        if np.any(near_limit.sum(axis=0) >= 5):
+            backward, backward_cost = fit_order(range(len(q) - 1, -1, -1))
+            if backward_cost < cost:
+                angles, cost = backward, backward_cost
+            if cost / len(q) > .025:
+                alternate, _ = fit_order(range(len(q)), independent=True)
+                # Independent seeds recover the ordinary shoulder branch on
+                # both sides of an overhead reach. Ease any branch transition.
+                alternate = gaussian_filter1d(alternate, 1., axis=0, mode="nearest")
+                for order in (range(1, len(q)), range(len(q) - 2, -1, -1)):
+                    for i in order:
+                        neighbor = alternate[i - order.step]
+                        alternate[i] = np.clip(alternate[i], neighbor - .24, neighbor + .24)
+                score = 0.
+                for i, a in enumerate(alternate):
+                    d.qpos[geom.addresses] = q[i]
+                    d.qpos[m.jnt_qposadr[ids]] = a
+                    mujoco.mj_kinematics(m, d)
+                    rot = d.xmat[torso].reshape(3, 3)
+                    fitted = np.diff(d.xpos[bodies], axis=0) / lengths[:, None]
+                    score += np.sum((fitted - np.stack((upper[i], lower[i])) @ rot.T) ** 2)
+                score += .003 * np.sum(np.diff(alternate, axis=0) ** 2)
+                if score < cost:
+                    angles = alternate
+        # Near a shoulder-axis alignment, refine the entire risky interval
+        # with fixed neighboring poses. Alternating sweeps propagate the
+        # incoming and outgoing motion without splicing two IK solutions.
+        alignment = np.abs(np.sin(angles[:, 1]))
+        margin = np.minimum(angles - bounds[:, 0], bounds[:, 1] - angles)
+        risk = (alignment > .90) | (margin[:, [0, 2]].min(axis=1) < np.deg2rad(8))
+        active = np.flatnonzero(maximum_filter1d(risk, size=17))
+        for sweep in range(8 if len(active) else 0):
+            for i in active[::1 if sweep % 2 == 0 else -1]:
+                a = angles[i]
+                d.qpos[geom.addresses] = q[i]
+                J, residual, rot, fitted = arm_task(i, a)
+                _, sigmas, vectors = np.linalg.svd(J, full_matrices=False)
+                damping = np.maximum(.12 ** 2 - sigmas ** 2, 0.)
+                system = J.T @ J + vectors.T @ (damping[:, None] * vectors)
+                rhs = J.T @ residual
                 if palm_axes is not None:
-                    axis = directions[1]
-                    # Virtual palm normal: palms face medially in the S17 neutral pose.
-                    normal = d.xmat[bodies[2]].reshape(3, 3)[:, 1] * (-1 if side == "l" else 1)
-                    goal = rotation @ palm[i]
-                    twist = np.arctan2(axis @ np.cross(normal, goal), normal @ goal)
-                    mujoco.mj_jacBody(m, d, None, angular_jac, bodies[2])
-                    weight = .18 * confidence[i]
-                    J = np.vstack((J, weight * (axis @ angular_jac[:, m.jnt_dofadr[ids]])))
-                    error = np.r_[error, weight * np.clip(twist, -.7, .7)]
-                step = np.linalg.solve(J.T @ J + .02*np.eye(4), J.T @ error + .01*(prev - angles))
-                updated = np.clip(angles + np.clip(step, -.22, .22), *m.jnt_range[ids].T)
-                change = np.max(abs(updated - angles))
-                angles = updated
-                if change < 1e-4:
-                    break
-            pose[cols] = angles
-            prev = angles
+                    row, twist = palm_twist(i, rot, fitted)
+                    w = (.09 * confidence[i]) ** 2
+                    system += w * np.outer(row, row)
+                    rhs += w * row * twist
+                neutral = np.clip(a, bounds[:, 0] + .12, bounds[:, 1] - .12)
+                rhs += .04 * (neutral - a)
+                lo, hi = bounds.T.copy()
+                for j in (i - 1, i + 1):
+                    if 0 <= j < len(angles):
+                        rhs += .12 * (angles[j] - a)
+                        system += .12 * np.eye(4)
+                        lo = np.maximum(lo, angles[j] - .24)
+                        hi = np.minimum(hi, angles[j] + .24)
+                delta = np.linalg.solve(system + .045 * np.eye(4), rhs)
+                angles[i] = np.clip(a + np.clip(delta, -.12, .12), lo, hi)
+        q[:, cols] = angles
 
 
 def separate_hands(q, geom):
@@ -1131,7 +1227,7 @@ def main():
     with (out / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         spec = dict(
-            schema="seed_s17_frax_v20",
+            schema="seed_s17_frax_v23",
             robot="biped_s17_ver",
             fps=FPS,
             motions_sha256=digest,
