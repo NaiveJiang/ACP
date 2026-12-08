@@ -1,0 +1,14 @@
+{
+  "source": "/home/dpk/\u4e0b\u8f7d/roban_handball/roban_robot_assets/roban_handball/xml/roban_handball.xml",
+  "removed_collision_geoms": 37,
+  "added_collision_geoms": 30,
+  "mesh_assets_copied": 26,
+  "source_exclusions": 33,
+  "mapped_exclusions": 31,
+  "fixed_body_mapping": {
+    "l_handball": "zarm_l4_link",
+    "r_handball": "zarm_r4_link"
+  },
+  "baseline_xml_sha256": "18d40e05d7d630db32b66aa7e5add806bdbe0cefde223a86fa6553b604033955",
+  "merged_xml_sha256": "aaf25b49ff0409850611e3e2bafa4fbdfbddf637b4a2a57896a050d10023094c"
+}

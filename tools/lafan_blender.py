@@ -16,6 +16,29 @@ DEFAULT_MANIFEST = ROOT / "logs/lafan1_walk_reference_001/reference/manifest.jso
 
 
 def read_clips(args, robot):
+    if args.partymimic_npz:
+        from scipy.spatial.transform import Rotation, Slerp
+
+        for path in args.partymimic_npz:
+            pos, quat, joints, fps = robot.load_motion(str(path))
+            stop = len(pos) if args.seconds is None else min(len(pos), int(args.seconds * fps) + 1)
+            if stop < 2:
+                raise ValueError(f"{path}: expected at least two preview frames")
+            time = np.arange(stop) / fps
+            sample_time = np.arange(int(np.floor(time[-1] * args.fps + 1e-8)) + 1) / args.fps
+            sample_time = np.minimum(sample_time, time[-1])
+            matrix = np.column_stack((pos[:stop], joints[:stop]))
+            sampled = np.column_stack([np.interp(sample_time, time, col) for col in matrix.T])
+            rotation = Slerp(time, Rotation.from_quat(quat[:stop], scalar_first=True))(sample_time)
+            pose = np.broadcast_to(robot.model.qpos0, (len(sampled), robot.model.nq)).copy()
+            pose[:, robot.root:robot.root+3] = sampled[:, :3]
+            pose[:, robot.root+3:robot.root+7] = rotation.as_quat(scalar_first=True)
+            pose[:, robot.joint_qpos] = sampled[:, 3:]
+            yield path.stem, 0, stop, pose, next(
+                (parent.name for parent in path.parents if parent.parent.name in ("planner", "tracker")), ""
+            )
+        return
+
     if args.csv is not None:
         pose = robot.load(args.csv, args.fps)
         stop = len(pose) if args.stop is None else args.stop
@@ -38,9 +61,22 @@ def read_clips(args, robot):
 def export_payload(args, path):
     import mujoco
 
-    from supermimic.acp.footstep.motion_matching import Robot
+    if args.partymimic_npz:
+        from types import SimpleNamespace
 
-    robot = Robot()
+        from partymimic.robot import get_robot
+
+        spec = get_robot("roban")
+        model = mujoco.MjModel.from_xml_path(spec.mjcf_path)
+        free = int(np.flatnonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_FREE).item())
+        robot = SimpleNamespace(model=model, free=free, root=int(model.jnt_qposadr[free]),
+                                joint_qpos=[int(model.joint(name).qposadr[0]) for name in spec.joint_names],
+                                load_motion=spec.load_motion)
+    else:
+        from supermimic.acp.footstep.motion_matching import Robot
+
+        robot = Robot()
+
     model = robot.model
     root_body = int(model.jnt_bodyid[robot.free])
     bodies, visuals, arrays = [], [], {}
@@ -58,6 +94,8 @@ def export_payload(args, path):
     for geom in range(model.ngeom):
         mesh = int(model.geom_dataid[geom])
         if model.geom_group[geom] != 1 or model.geom_type[geom] != mujoco.mjtGeom.mjGEOM_MESH:
+            continue
+        if args.partymimic_npz and (model.geom_contype[geom] or model.geom_conaffinity[geom]):
             continue
         mat = model.geom_matid[geom]
         rgba = model.mat_rgba[mat] if mat >= 0 else model.geom_rgba[geom]
@@ -85,11 +123,13 @@ def export_payload(args, path):
     if not poses:
         raise ValueError("No motion clips to preview")
 
-    fps = args.fps if args.csv else json.loads(
+    fps = args.fps if args.csv or args.partymimic_npz else json.loads(
         ((args.manifest or DEFAULT_MANIFEST).parent.parent / "metadata.json").read_text())["sample_hz"]
     source_kind = "raw CSV" if args.csv else "training reference"
     if any(mark["variant"] for mark in marks):
         source_kind = "Motion Matching preview"
+    if args.partymimic_npz:
+        source_kind = "PartyMimic reference review"
     info = dict(bodies=bodies, visuals=visuals, marks=marks, root_body=root_body, root_qpos=robot.root,
                 fps=fps, source_kind=source_kind)
     np.savez_compressed(path, poses=np.concatenate(poses), info=json.dumps(info), **arrays)
@@ -177,6 +217,28 @@ def make_blend(payload, output):
             materials[rgba] = color
         mesh.materials.append(materials[rgba])
 
+    if info["source_kind"] == "PartyMimic reference review":
+        # Keep the floor fixed in world space so stance-foot sliding remains visible.
+        xy = poses[:, info["root_qpos"]:info["root_qpos"]+2]
+        lower = np.floor(2 * (xy.min(axis=0) - 4)).astype(int)
+        upper = np.ceil(2 * (xy.max(axis=0) + 4)).astype(int)
+        vertices, faces, tiles = [], [], []
+        for x in range(lower[0], upper[0]):
+            for y in range(lower[1], upper[1]):
+                vertex = len(vertices)
+                vertices.extend(((x + dx)/2, (y + dy)/2, 0.) for dx, dy in ((0, 0), (1, 0), (1, 1), (0, 1)))
+                faces.append(tuple(range(vertex, vertex + 4)))
+                tiles.append((x+y) % 2)
+        grid = bpy.data.meshes.new("World fixed checker")
+        grid.from_pydata(vertices, [], faces)
+        floor = bpy.data.objects.new(grid.name, grid)
+        scene.collection.objects.link(floor)
+        for name, rgb in (("Slate", (.24, .29, .34)), ("Light", (.49, .55, .60))):
+            mat = bpy.data.materials.new(name)
+            mat.diffuse_color = (*rgb, 1.)
+            grid.materials.append(mat)
+        grid.polygons.foreach_set("material_index", tiles)
+
     follow = empty("Camera follows RoBan XY")
     follow.hide_set(True)
     copy = follow.constraints.new("COPY_LOCATION")
@@ -194,14 +256,14 @@ def make_blend(payload, output):
     scene.render.fps = round(info["fps"])
     scene.render.fps_base = scene.render.fps / info["fps"]
     scene.frame_end = len(poses)
-    legend = bpy.data.texts.new("LAFAN1 source index")
-    legend.write("Blender frames are inclusive. CSV rows are 0-based, with the stop row excluded.\n\n")
+    legend = bpy.data.texts.new("Motion source index")
+    legend.write("Blender frames are inclusive. Source frames are 0-based, with the stop frame excluded.\n\n")
     for mark in info["marks"]:
         start, stop, frame = mark["start"], mark["stop"], mark["frame"]
         source = mark["source"]
         variant = f"{mark['variant']} | " if mark["variant"] else ""
         scene.timeline_markers.new(f"{variant}{source} [{start}:{stop}]", frame=frame)
-        legend.write(f"{frame:6d}-{frame+mark['length']-1:<6d}  {variant}{source}.csv [{start}:{stop}]\n")
+        legend.write(f"{frame:6d}-{frame+mark['length']-1:<6d}  {variant}{source} [{start}:{stop}]\n")
     scene.frame_set(1)
     for screen in bpy.data.screens:
         for area in screen.areas:
@@ -218,16 +280,22 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--csv", type=Path, help="Preview a raw retargeted CSV")
     source.add_argument("--manifest", type=Path, help="Preview the prepared references listed in the manifest")
+    source.add_argument("--partymimic-npz", type=Path, nargs="+", help="Preview S17 PartyMimic clips in the given order")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--blender", default=shutil.which("blender") or str(Path.home()/"blender-5.2.0-linux-x64/blender"))
     parser.add_argument("--start", type=int, default=0, help="First raw data row")
     parser.add_argument("--stop", type=int, help="Exclusive last raw data row")
-    parser.add_argument("--fps", type=float, default=30., help="Raw CSV sample rate")
+    parser.add_argument("--fps", type=float, help="Raw CSV sample rate (30) or PartyMimic preview rate (50)")
+    parser.add_argument("--seconds", type=float, help="Maximum seconds per PartyMimic clip")
     args = parser.parse_args()
+    if args.fps is None:
+        args.fps = 50. if args.partymimic_npz else 30.
     if not math.isfinite(args.fps) or args.fps < 1.:
         parser.error("--fps must be at least 1")
     if (args.start != 0 or args.stop is not None) and args.csv is None:
         parser.error("--start and --stop require --csv")
+    if args.seconds is not None and (not args.partymimic_npz or not math.isfinite(args.seconds) or args.seconds <= 0):
+        parser.error("--seconds requires --partymimic-npz and a positive finite duration")
     output = args.out.resolve()
     if output.suffix != ".blend" or output.exists():
         parser.error("--out must be a new .blend file")

@@ -1,0 +1,268 @@
+{
+  "robot": "Roban S17",
+  "root_body": "base_link",
+  "foot_links": [
+    "leg_l6_link",
+    "leg_r6_link"
+  ],
+  "root_quaternion_order": "wxyz",
+  "joint_names": [
+    "waist_yaw_joint",
+    "leg_l1_joint",
+    "leg_l2_joint",
+    "leg_l3_joint",
+    "leg_l4_joint",
+    "leg_l5_joint",
+    "leg_l6_joint",
+    "leg_r1_joint",
+    "leg_r2_joint",
+    "leg_r3_joint",
+    "leg_r4_joint",
+    "leg_r5_joint",
+    "leg_r6_joint",
+    "zarm_l1_joint",
+    "zarm_l2_joint",
+    "zarm_l3_joint",
+    "zarm_l4_joint",
+    "zarm_r1_joint",
+    "zarm_r2_joint",
+    "zarm_r3_joint",
+    "zarm_r4_joint"
+  ],
+  "default_joint_pos": [
+    0.0,
+    -0.285,
+    -0.0194,
+    -0.201,
+    0.404,
+    -0.221,
+    0.0,
+    0.285,
+    0.0194,
+    0.201,
+    0.404,
+    -0.221,
+    0.0,
+    0.1,
+    0.05,
+    0.0,
+    -0.2,
+    0.1,
+    -0.05,
+    0.0,
+    -0.2
+  ],
+  "action_scale": [
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.35,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.35,
+    0.25,
+    0.25,
+    0.25,
+    0.05,
+    0.05,
+    0.25,
+    0.25,
+    0.05,
+    0.05,
+    0.25
+  ],
+  "joint_limits": [
+    [
+      -2.61799,
+      2.61799
+    ],
+    [
+      -3.228,
+      2.44346
+    ],
+    [
+      -0.837758,
+      2.40855
+    ],
+    [
+      -1.7453,
+      1.7453
+    ],
+    [
+      -0.0872665,
+      2.53073
+    ],
+    [
+      -0.872665,
+      0.523599
+    ],
+    [
+      -0.261799,
+      0.261799
+    ],
+    [
+      -2.44346,
+      3.228
+    ],
+    [
+      -2.40855,
+      0.837758
+    ],
+    [
+      -1.7453,
+      1.7453
+    ],
+    [
+      -0.0872665,
+      2.53073
+    ],
+    [
+      -0.872665,
+      0.523599
+    ],
+    [
+      -0.261799,
+      0.261799
+    ],
+    [
+      -3.14159,
+      2.0944
+    ],
+    [
+      -0.52,
+      3.316
+    ],
+    [
+      -1.5708,
+      1.5708
+    ],
+    [
+      -2.26893,
+      0.08726
+    ],
+    [
+      -3.14159,
+      2.0944
+    ],
+    [
+      -3.3161,
+      0.52
+    ],
+    [
+      -1.5708,
+      1.5708
+    ],
+    [
+      -2.26893,
+      0.08726
+    ]
+  ],
+  "sim_dt_s": 0.002,
+  "decimation": 10,
+  "control_dt_s": 0.02,
+  "sole": "convex_sole_v1",
+  "sole_bottom_z_m": -0.041,
+  "actuator": {
+    "frictionloss": 0.0,
+    "viscous_damping": 0.02,
+    "stiffness": {
+      "waist_yaw_joint": 65.57759948259813,
+      "leg_l1_joint": 245.28730425939358,
+      "leg_l2_joint": 245.28730425939358,
+      "leg_l3_joint": 65.57759948259813,
+      "leg_l4_joint": 245.28730425939358,
+      "leg_l5_joint": 115.67965926428815,
+      "leg_l6_joint": 115.67965926428815,
+      "leg_r1_joint": 245.28730425939358,
+      "leg_r2_joint": 245.28730425939358,
+      "leg_r3_joint": 65.57759948259813,
+      "leg_r4_joint": 245.28730425939358,
+      "leg_r5_joint": 115.67965926428815,
+      "leg_r6_joint": 115.67965926428815,
+      "zarm_l1_joint": 9.672212313067572,
+      "zarm_l2_joint": 57.839829632144074,
+      "zarm_l3_joint": 57.839829632144074,
+      "zarm_l4_joint": 57.839829632144074,
+      "zarm_r1_joint": 9.672212313067572,
+      "zarm_r2_joint": 57.839829632144074,
+      "zarm_r3_joint": 57.839829632144074,
+      "zarm_r4_joint": 57.839829632144074
+    },
+    "damping": {
+      "waist_yaw_joint": 4.472999620181147,
+      "leg_l1_joint": 16.7308658359578,
+      "leg_l2_joint": 16.7308658359578,
+      "leg_l3_joint": 4.472999620181147,
+      "leg_l4_joint": 16.7308658359578,
+      "leg_l5_joint": 7.890424108756124,
+      "leg_l6_joint": 7.890424108756124,
+      "leg_r1_joint": 16.7308658359578,
+      "leg_r2_joint": 16.7308658359578,
+      "leg_r3_joint": 4.472999620181147,
+      "leg_r4_joint": 16.7308658359578,
+      "leg_r5_joint": 7.890424108756124,
+      "leg_r6_joint": 7.890424108756124,
+      "zarm_l1_joint": 0.6597344572538565,
+      "zarm_l2_joint": 3.945212054378062,
+      "zarm_l3_joint": 3.945212054378062,
+      "zarm_l4_joint": 3.945212054378062,
+      "zarm_r1_joint": 0.6597344572538565,
+      "zarm_r2_joint": 3.945212054378062,
+      "zarm_r3_joint": 3.945212054378062,
+      "zarm_r4_joint": 3.945212054378062
+    },
+    "effort_limit": {
+      "waist_yaw_joint": 83.5,
+      "leg_l1_joint": 135.0,
+      "leg_l2_joint": 135.0,
+      "leg_l3_joint": 83.5,
+      "leg_l4_joint": 135.0,
+      "leg_l5_joint": 60.0,
+      "leg_l6_joint": 60.0,
+      "leg_r1_joint": 135.0,
+      "leg_r2_joint": 135.0,
+      "leg_r3_joint": 83.5,
+      "leg_r4_joint": 135.0,
+      "leg_r5_joint": 60.0,
+      "leg_r6_joint": 60.0,
+      "zarm_l1_joint": 13.75,
+      "zarm_l2_joint": 31.0,
+      "zarm_l3_joint": 31.0,
+      "zarm_l4_joint": 31.0,
+      "zarm_r1_joint": 13.75,
+      "zarm_r2_joint": 31.0,
+      "zarm_r3_joint": 31.0,
+      "zarm_r4_joint": 31.0
+    },
+    "friction_static": 0.2,
+    "activation_vel": 0.1,
+    "friction_dynamic": 0.0,
+    "joint_armature": {
+      "waist_yaw_joint": 0.0339,
+      "leg_l1_joint": 0.1268,
+      "leg_l2_joint": 0.1268,
+      "leg_l3_joint": 0.0339,
+      "leg_l4_joint": 0.1268,
+      "leg_l5_joint": 0.0598,
+      "leg_l6_joint": 0.0598,
+      "leg_r1_joint": 0.1268,
+      "leg_r2_joint": 0.1268,
+      "leg_r3_joint": 0.0339,
+      "leg_r4_joint": 0.1268,
+      "leg_r5_joint": 0.0598,
+      "leg_r6_joint": 0.0598,
+      "zarm_l1_joint": 0.005,
+      "zarm_l2_joint": 0.0299,
+      "zarm_l3_joint": 0.0299,
+      "zarm_l4_joint": 0.0299,
+      "zarm_r1_joint": 0.005,
+      "zarm_r2_joint": 0.0299,
+      "zarm_r3_joint": 0.0299,
+      "zarm_r4_joint": 0.0299
+    }
+  }
+}

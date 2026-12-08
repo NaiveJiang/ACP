@@ -26,3 +26,8 @@ results/analysis/
 videos/
 data/
 data_collect_repo/
+
+# Bundled PartyMimic source tools and published demo assets.
+!/partymimic/tools/data/
+!/partymimic/docs/static/videos/
+!/partymimic/docs/static/videos/*.mp4

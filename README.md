@@ -7,6 +7,8 @@
 
 **RoBan 全身跟踪器与 Learned Motion Matching：** 同一 checkout 提供 BlinkMimic 全身参考训练、EMA 跟踪验收和六帧 LMM 规划接口。见 [训练与验收流程](README_BLINK_MIMIC.md#roban-平地跟踪器与-lmm)。
 
+**PartyMimic S17** 使用独立环境运行全身跟踪训练、MuJoCo 播放、评估和 ONNX 导出。见 [S17 运行说明](README_PARTYMIMIC.md)。
+
 **联合训练修正版 v8：** 增加未来目标实现、真实未来反馈、平地支撑高度投影与脚底防滑，使用 `run_contact_joint_consistent.sh`，从 v6 重新初始化；见 [README_CONSISTENT_JOINT.md](README_CONSISTENT_JOINT.md)。
 
 **速度规划器＋控制器联合微调 v7：** `run_contact_joint.sh`，初始化现有 v6 控制器与离线规划器，两者共同优化，速度只进入规划器；见 [README_JOINT_CONTACT.md](README_JOINT_CONTACT.md)。
